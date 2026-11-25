@@ -15,14 +15,21 @@ live in `docs/findings.md` and are not binding — see **Reference material** be
 
 ## Tests
 
-**No test suite is tracked in this repository.** About forty-five `*_test.py` files exist,
-all of them inside session scratchpad directories under `%TEMP%\claude\...`, which are
-temporary and per-session. Anything written there is gone as far as the next session is
-concerned, and `docs/findings.md` refers to suites — `tree_test`, `recut_test` — that
-cannot be run from a clean checkout.
+**One test is tracked: `tests/detour_seed_test.py`.** Run it with
+`./.venv/Scripts/python.exe tests/detour_seed_test.py`, from anywhere — it stubs both
+solvers, so it needs no cell and no study and takes under a second. It holds the rule
+that a detour's legs draw each gun opening's seed from a block of its own, and that the
+block names the opening rather than the order the legs happened to try it in. There is no
+runner and no framework: it prints what it found, exits non-zero, and says what broke.
+
+**Everything else is untracked.** About forty-five `*_test.py` files exist, all of them
+inside session scratchpad directories under `%TEMP%\claude\...`, which are temporary and
+per-session. Anything written there is gone as far as the next session is concerned, and
+`docs/findings.md` refers to suites — `tree_test`, `recut_test` — that cannot be run
+from a clean checkout.
 
 So: a suite written to the scratchpad is a working tool, not a deliverable. If a test is
-meant to hold a guarantee over time, it has to be committed.
+meant to hold a guarantee over time, it has to be committed, as that one was.
 
 ## Studies and data
 
