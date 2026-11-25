@@ -38,6 +38,13 @@ meant to hold a guarantee over time, it has to be committed.
 ## Running things
 
 - Ask before any test expected to take longer than **three minutes**.
+- A recorded search can be stepped through instead of re-run. `plan_joint` and
+  `plan_cartesian` each build their generator with `np.random.default_rng(budget.seed)`
+  and draw from nothing else, so a seed replays a search exactly: reconstruct the draw
+  sequence and iteration *k* is the configuration the tree aimed at on its *k*th sample.
+  Geometry changes only where an extend stopped, never what it was reaching for. The seed
+  is in the log line and in each solve entry of a `.treedata.js`, so two searches reading
+  the same seed asked the same question whatever their labels say.
 - Report what the run actually did. If it failed, say so with the output; if a step was
   skipped, say that.
 
