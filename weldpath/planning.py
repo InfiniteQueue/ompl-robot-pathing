@@ -2723,7 +2723,8 @@ def _lead_with(values: list, leads: list) -> list:
 
 
 def _tree_leg(cell: Cell, qa: np.ndarray, qb: np.ndarray, *, opening: float | None,
-              cfg: _LegSettings, what: str, log, record: list | None = None) -> list[Run]:
+              cfg: _LegSettings, what: str, log, record: list | None = None,
+              seed_block: int = 0) -> list[Run]:
     """One leg joined by the Cartesian tree alone, at one gun opening.
 
     This is the leg between a locator and that locator's **own** fallback pose, which is
@@ -2756,8 +2757,17 @@ def _tree_leg(cell: Cell, qa: np.ndarray, qb: np.ndarray, *, opening: float | No
         # the tree is switched off, so reaching here would mean that decision was skipped.
         raise PlanningError(f"the cartesian tree is switched off, so nothing can plan "
                             f"{what}")
+    # **``seed_block`` is why this leg does not re-run the same search at every opening.**
+    # ``_cartesian_solutions`` gives opening *k* of the list it is handed the seed block
+    # ``k * _SEED_BLOCK``, which is what keeps two openings of a direct transit apart --
+    # but this hands it one opening, so that index is always 0 and every call would start
+    # from the budget's own seed.  The caller knows which opening of the detour this is and
+    # passes it, so the block names the opening rather than the position in a one-element
+    # list.
     found = _cartesian_solutions(cell, qa, qb,
-                                 replace(cfg.cartesian, process_seconds=0.0),
+                                 replace(cfg.cartesian, process_seconds=0.0,
+                                         seed=cfg.cartesian.seed
+                                         + seed_block * _SEED_BLOCK),
                                  cfg.check_step, [opening], log,
                                  deadline=cfg.deadline, zone=cfg.zone, gun=cfg.gun,
                                  wide_box_mm=cfg.cartesian.wide_box_mm)
@@ -2904,6 +2914,37 @@ def _plan_detour(cell: Cell, qa: np.ndarray, qb: np.ndarray, *, poses: list,
         # ``all`` offers the same nothing twice.  There is one thing to try here.
         options = [None]
 
+    def _seed_block(opening: float | None) -> int:
+        """Which seed block an opening draws from, so two openings are two searches.
+
+        **Every leg below is planned by its own call, and a seed counter is born with that
+        call.**  ``_Sampler.joint_runs`` is reset per sampler and a sampler is built inside
+        ``_plan_direct``, which is inside the opening loop -- so the mechanism that varies
+        seeds sat one frame below the loop that needs them varied, and without this every
+        opening a leg was offered re-ran the search the opening before it ran.  Measured on
+        Path 1's ``73052-11-R_2t -> 73052-06-R_2t``, written 2026-11-16: eight openings
+        tried on the traverse, and the first extend of all eight pointed at
+        ``default_rng(0)``'s first drawn configuration to a cosine of 1.000000, the trees
+        at 85 mm and 80 mm coming out identical node for node.  The gun changes where an
+        extend stops, never what it was aiming at, so eight attempts cost eight clocks and
+        asked one question.
+
+        **Keyed on the opening, not on the order it was tried in.**  ``allowed`` is
+        ``_lead_with``-reordered per leg so that a leg prefers the opening its neighbours
+        hold, which means a position in it depends on what the legs before it committed to.
+        Indexing that would make a search reproducible only by reproducing every leg before
+        it, which is the fault ``_SEED_BLOCK`` exists to remove rather than to move.
+        ``options`` is fixed for the segment, so opening *k* is block *k* whatever ran.
+
+        Compared with ``_same_opening`` rather than by equality, as everything else here
+        does, and anything not in ``options`` gets a block of its own past the end rather
+        than silently sharing block 0.
+        """
+        for k, value in enumerate(options):
+            if _same_opening(opening, value):
+                return k
+        return len(options)
+
     # Legs locked to one gun state.  The via between leg i-1 and leg i is ``points[i]``,
     # and a via inside the stop band is one the gun cannot change at, so those two legs
     # share an opening whatever it turns out to be.
@@ -2950,10 +2991,15 @@ def _plan_detour(cell: Cell, qa: np.ndarray, qb: np.ndarray, *, poses: list,
                     + (f"; the last failure was: {last}" if last else ""))
             log(f"      detour leg {i + 1}/{n}, {what}{_gun_note(opening)}")
             got: list[np.ndarray] = []
+            # Both solvers get it: the extraction legs go to the Cartesian tree and the
+            # traverse to the joint one, and each was restarting from its budget's own seed
+            # at every opening.
+            block = _seed_block(opening)
             try:
                 if own[i]:
                     runs = _tree_leg(cell, points[i], points[i + 1], opening=opening,
-                                     cfg=cfg, what=what, log=log, record=got)
+                                     cfg=cfg, what=what, log=log, record=got,
+                                     seed_block=block)
                 else:
                     with cell.gun_opening(opening):
                         runs, _ = _plan_direct(
@@ -2962,8 +3008,11 @@ def _plan_detour(cell: Cell, qa: np.ndarray, qb: np.ndarray, *, poses: list,
                             check_step=cfg.check_step,
                             continuous_check=cfg.continuous_check,
                             shortcut_seconds=0.0, polish_seconds=0.0,
-                            zone=cfg.zone, cartesian=traverse,
-                            joint=cfg.joint,
+                            zone=cfg.zone,
+                            cartesian=(None if traverse is None else replace(
+                                traverse, seed=traverse.seed + block * _SEED_BLOCK)),
+                            joint=(None if cfg.joint is None else replace(
+                                cfg.joint, seed=cfg.joint.seed + block * _SEED_BLOCK)),
                             direct_clearance=cfg.direct_clearance,
                             relocate=cfg.relocate,
                             finish_attempts=cfg.finish_attempts,
