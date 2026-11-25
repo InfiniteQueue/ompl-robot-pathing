@@ -67,13 +67,19 @@ class Search:
     is a straight tool move in one and a joint chord in the other.
     """
 
-    __slots__ = ("order", "label", "kind", "nodes", "start", "goal")
+    __slots__ = ("order", "label", "kind", "nodes", "seed", "start", "goal")
 
-    def __init__(self, order: int, label: str, kind: str, nodes: int, start, goal):
+    def __init__(self, order: int, label: str, kind: str, nodes: int, start, goal,
+                 seed: int | None = None):
         self.order = order
         self.label = label
         self.kind = kind
         self.nodes = nodes
+        # The seed the search drew from, or ``None`` from a caller that did not say.
+        # Kept because a search is deterministic in it, so it is the one field that
+        # says whether two of these asked the same question: a label counts runs
+        # within one caller and two callers both count from one.
+        self.seed = seed
         self.start = start
         self.goal = goal
 
@@ -106,7 +112,8 @@ def active() -> bool:
     return _on
 
 
-def offer(label: str, start_tree, goal_tree, kind: str = "cartesian") -> None:
+def offer(label: str, start_tree, goal_tree, kind: str = "cartesian",
+          seed: int | None = None) -> None:
     """Offer one search's pair of trees.
 
     Called whatever the search returned.  A run that *solved* is offered too, because a
@@ -130,6 +137,13 @@ def offer(label: str, start_tree, goal_tree, kind: str = "cartesian") -> None:
     A ``limit`` below the number of kinds cannot hold them all, and then the first kind to
     fill it is the one kept -- there is no room for the second, and dropping one of these
     to make it would be the same loss by another name.
+
+    ``seed`` is what the search drew from, where the caller knows it.  Optional because
+    this module is a diagnostic and must never be the reason a search does not run, but
+    worth passing: without it a failure view shows two searches at two gun openings and
+    cannot say whether they drew the same configurations or different ones, which on one
+    real segment was the difference between eight attempts and one attempt made eight
+    times.
     """
     global _runs, _dropped
     if not _on:
@@ -139,14 +153,16 @@ def offer(label: str, start_tree, goal_tree, kind: str = "cartesian") -> None:
     except Exception:                   # diagnostics must never break a search
         return
     with _lock:
-        _offer(str(label), str(kind), size, start_tree, goal_tree)
+        _offer(str(label), str(kind), size, start_tree, goal_tree,
+               None if seed is None else int(seed))
 
 
-def _offer(label: str, kind: str, size: int, start_tree, goal_tree) -> None:
+def _offer(label: str, kind: str, size: int, start_tree, goal_tree,
+           seed: int | None = None) -> None:
     """The body of :func:`offer`, which holds ``_lock`` for the whole of it."""
     global _runs, _dropped
     _runs += 1
-    got = Search(_runs, label, kind, size, start_tree, goal_tree)
+    got = Search(_runs, label, kind, size, start_tree, goal_tree, seed)
     if not _limit or len(_kept) < _limit:
         _kept.append(got)
         return

@@ -400,7 +400,7 @@ def write(cell, man, directory: str, *, segment: str, failure: str,
         for s, search in enumerate(kept or []):
             kind = str(getattr(search, "kind", "cartesian"))
             data["kinds"][kind] = data["kinds"].get(kind, 0) + 1
-            data["solves"].append({
+            entry = {
                 "id": int(getattr(search, "order", s + 1)),
                 "label": str(search.label),
                 # Additive and optional, so the format is not bumped for it: a viewer that
@@ -410,7 +410,22 @@ def write(cell, man, directory: str, *, segment: str, failure: str,
                 # Cartesian pair are two sets of dots with the same story.
                 "kind": kind,
                 "nodes": int(len(search.start.nodes) + len(search.goal.nodes)),
-            })
+            }
+            # **The seed, which is the one field that says whether two searches here asked
+            # the same question.**  Each is deterministic in it -- ``plan_joint`` and
+            # ``plan_cartesian`` both build their generator from it and draw from nothing
+            # else -- so two rows reading one seed drew the same configurations in the same
+            # order and differ only in where the geometry stopped them.  The labels cannot
+            # say that: a leg retried at eight gun openings is eight callers each counting
+            # its own runs from one, so all eight label themselves "run 1".
+            #
+            # Additive like ``kind``, and omitted rather than guessed where the search
+            # offered none, so a caller that has not been taught to pass one still writes a
+            # file the viewer reads.
+            seed = getattr(search, "seed", None)
+            if seed is not None:
+                entry["seed"] = int(seed)
+            data["solves"].append(entry)
         for (s, name, tree), share in zip(flat, shares):
             data["trees"].append({"solve": s, "name": name,
                                   **_tree(cell, man, tree, links, share,
