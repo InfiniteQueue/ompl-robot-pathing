@@ -1064,20 +1064,20 @@ class ToolpathPlanner:
                 for number in range(max(1, self.refine_attempts))]
         if not jobs:
             return
-        # The stage trace is one file written as the passes run, so several refinements
-        # writing at once would interleave two segments inside one route's stages and the
-        # file would describe a route nobody planned.  It is a diagnostic asked for by
-        # name, so the honest trade is to keep it readable and spend the time.
-        traced = stagetrace.active()
-        threads = 1 if traced else parallel.threads(len(jobs))
+        # This ran on one thread whenever the stage trace was on, which --write-log turns
+        # on by default, so the refinement was in practice never parallel.  The trace is
+        # one file with no locking and a stage is one write per waypoint, so two
+        # refinements writing together split one route's table rather than merely
+        # reordering blocks.  ``parallel.run`` now buffers the trace per attempt and
+        # replays the buffers in submission order, as it already did for the log, so the
+        # file a parallel run writes is the file a sequential one would have written.
+        threads = parallel.threads(len(jobs))
         self.log(f"refining {len(pending)} segment"
                  f"{'' if len(pending) == 1 else 's'}: {len(jobs)} job"
                  f"{'' if len(jobs) == 1 else 's'} of up to "
                  f"{self.shortcut_seconds:g}s shortcutting and "
                  f"{self.polish_seconds:g}s polishing"
-                 + (f", {threads} at once" if threads > 1
-                    else ", one at a time because the stage trace is on" if traced
-                    else ""))
+                 + (f", {threads} at once" if threads > 1 else ""))
         # **Every job gets its own cell, and it is cloned here, under that segment's own
         # margins.**  A segment is planned inside ``_clearance_for``, which sets the
         # obstacle clearance the whole of it is judged to -- a weld at either end earns a

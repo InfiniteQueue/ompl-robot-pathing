@@ -32,6 +32,15 @@ submission order, flushing each as soon as every attempt before it has finished.
 transcript is therefore identical in shape to a sequential run -- the same lines, the same
 order -- and only the timings differ.
 
+**The stage trace gets the same treatment, and for a sharper reason.**  It is one file
+with no locking and a stage is one write per waypoint, so attempts writing to it together
+would not merely reorder blocks but split them, leaving one route's table with another
+route's rows in it.  :func:`run` binds a :mod:`weldpath.stagetrace` buffer around each
+attempt and replays it beside that attempt's log lines, which is what lets the refinement
+of several segments run at once while the trace is on -- it used to be the reason it could
+not.  Route numbers are assigned as the buffers are replayed rather than as the blocks are
+written, so they count blocks in the file and not the order threads happened to reach them.
+
 **One worker is not "parallel with one thread".**  At ``workers <= 1`` :func:`run` calls
 each attempt inline on the calling thread with the caller's own ``log``, so there is no
 pool, no buffer and no thread.  That is the path a run takes with ``--workers 1``, and it
@@ -41,6 +50,8 @@ from __future__ import annotations
 
 import os
 from concurrent.futures import ThreadPoolExecutor
+
+from . import stagetrace
 
 __all__ = ["configure", "setting", "threads", "run", "Buffer"]
 
@@ -137,14 +148,38 @@ def run(jobs, workers: int, log=print) -> list:
         return [job(log) for job in jobs]
 
     buffers = [Buffer() for _ in jobs]
+    traces = [stagetrace.buffer() for _ in jobs]
     results: list = [None] * len(jobs)
+
+    def bound(job, buf, trace):
+        """``job`` with its stage trace redirected, bound on the worker that runs it.
+
+        Bound here and not at submission because the binding is thread-local: done by the
+        thread doing the submitting it would redirect that thread's trace and leave every
+        worker writing to the file.  Released in ``finally`` so a thread the pool reuses
+        for a later attempt does not keep writing into an attempt that has finished.
+        """
+        def go():
+            stagetrace.bind(trace)
+            try:
+                return job(buf)
+            finally:
+                stagetrace.bind(None)
+
+        return go
+
     with ThreadPoolExecutor(max_workers=min(workers, len(jobs)),
                             thread_name_prefix="weldpath") as pool:
-        futures = [pool.submit(job, buf) for job, buf in zip(jobs, buffers)]
+        futures = [pool.submit(bound(job, buf, trace))
+                   for job, buf, trace in zip(jobs, buffers, traces)]
         for i, future in enumerate(futures):
             # Waiting on them in order is what makes the output ordered.  It costs
             # nothing: every attempt is already running, and the last one finishes when
             # it finishes whichever order they are read in.
             results[i] = future.result()
             buffers[i].flush_to(log)
+            # Safe without a lock, and only because of where it is: this is the one
+            # thread doing any flushing, and attempt i is finished by the time its
+            # buffer is read.
+            stagetrace.flush(traces[i])
     return results

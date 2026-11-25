@@ -15,12 +15,17 @@ live in `docs/findings.md` and are not binding — see **Reference material** be
 
 ## Tests
 
-**One test is tracked: `tests/detour_seed_test.py`.** Run it with
-`./.venv/Scripts/python.exe tests/detour_seed_test.py`, from anywhere — it stubs both
-solvers, so it needs no cell and no study and takes under a second. It holds the rule
-that a detour's legs draw each gun opening's seed from a block of its own, and that the
-block names the opening rather than the order the legs happened to try it in. There is no
-runner and no framework: it prints what it found, exits non-zero, and says what broke.
+**Two tests are tracked, both in `tests/`.** Run either with
+`./.venv/Scripts/python.exe tests/<name>.py`, from anywhere — each stubs what it needs,
+so neither wants a cell or a study and both finish well inside a second.
+
+| | what it holds |
+|---|---|
+| `detour_seed_test.py` | a detour's legs draw each gun opening's seed from a block of its own, and the block names the opening rather than the order the legs happened to try it in |
+| `stage_trace_test.py` | the stage trace a parallel run writes is byte for byte the file a sequential run would have written, route numbering included |
+
+There is no runner and no framework: each prints what it found, exits non-zero, and says
+what broke.
 
 **Everything else is untracked.** About forty-five `*_test.py` files exist, all of them
 inside session scratchpad directories under `%TEMP%\claude\...`, which are temporary and
