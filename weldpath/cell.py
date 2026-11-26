@@ -2169,7 +2169,15 @@ def build(man: Manifest, log=print, out_dir: str | None = None,
                 continue
             true_d = measured[(a, b)]
             base = clearance if (a, b) in obstacle else margin
-            if true_d < 0.0:
+            # What counts as a real overlap.  Against the parts, any at all.  Between the
+            # robot's own links, one past ``contact_ok_distance_mm``, which is exactly what
+            # that tolerance is for -- the line ``_relax_at_waypoints`` draws too.  It was 0
+            # for both from ad3bebf (2026-08-14), which added the obstacle clearance and in
+            # passing disabled every internal pair whose raw meshes touched at all: the gun
+            # against the base at ~7 mm, the very case this measurement exists to keep
+            # checked, lost its check for the whole run.
+            overlap = 0.0 if (a, b) in obstacle else margin
+            if true_d < overlap:
                 # Real geometry genuinely interpenetrates: a modelling problem, not
                 # something a margin should paper over.
                 if (a, b) in obstacle:
@@ -2180,7 +2188,7 @@ def build(man: Manifest, log=print, out_dir: str | None = None,
                     continue
                 disable.append((a, b))
                 log(f"  ACM: disabling {a} <-> {b} (exact overlap "
-                    f"{-true_d * 1000:.1f} mm)")
+                    f"{-true_d * 1000:.1f} mm, past the {-margin * 1000:.1f} mm tolerated)")
             elif true_d < base:
                 # Clear, but by less than the requested clearance.  The start pose is a
                 # given, so the pair keeps its check at the distance actually available
