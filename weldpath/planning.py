@@ -4901,6 +4901,13 @@ def validate(cell: Cell, path: list[np.ndarray], max_step: float = 0.05, *,
 def rotation_angle(Ra: np.ndarray, Rb: np.ndarray) -> float:
     """Shortest rotation angle, in radians, taking ``Ra`` onto ``Rb``.
 
+    The geodesic angle on SO(3): the single rotation about a single axis that takes one
+    orientation to the other, which is the one reading of "how far the tool turned" that
+    does not depend on how the orientation is parameterised.  Euler angles do -- a flip
+    reads as anything between 0 and 540 deg depending on the convention and on which axis
+    happens to be degenerate -- and summing joint deltas does not measure the tool at all.
+    Takes either the 3x3 blocks or the whole 4x4 poses; the translation is ignored.
+
     Taken as ``atan2(2 sin(theta), 2 cos(theta))`` from the relative rotation's skew part
     and trace, not as ``arccos`` of the trace alone.  ``arccos`` is flat at 1, so it cannot
     resolve a small angle: a rotation compared with itself, whose trace is 3 give or take
@@ -4913,8 +4920,12 @@ def rotation_angle(Ra: np.ndarray, Rb: np.ndarray) -> float:
     The skew part is itself a difference of near-equal entries, but one that cancels to
     rounding error, so the angle it gives near zero is of that order rather than its
     square root.
+
+    **Defined once.**  A second, ``arccos`` definition further down this module shadowed
+    this one from 2026-11-23 to 2026-11-26, bringing the fault above back: 709 of 2000
+    random rotations compared with themselves read over 1e-9.
     """
-    R = Ra.T @ Rb
+    R = np.asarray(Ra, dtype=float)[:3, :3].T @ np.asarray(Rb, dtype=float)[:3, :3]
     s = np.linalg.norm([R[2, 1] - R[1, 2], R[0, 2] - R[2, 0], R[1, 0] - R[0, 1]])
     return float(np.arctan2(s, np.trace(R) - 1.0))
 
@@ -5009,21 +5020,6 @@ def turn_crossings(a, b, revolute=None) -> list[int]:
                 continue
         out.append(i)
     return out
-
-
-def rotation_angle(Ra: np.ndarray, Rb: np.ndarray) -> float:
-    """How far the tool turns going from orientation ``Ra`` to ``Rb``, in radians.
-
-    The geodesic angle on SO(3): the single rotation about a single axis that takes one
-    orientation to the other, which is the one reading of "how far the tool turned" that
-    does not depend on how the orientation is parameterised.  Euler angles do -- a flip
-    reads as anything between 0 and 540 deg depending on the convention and on which axis
-    happens to be degenerate -- and summing joint deltas does not measure the tool at all.
-
-    Takes either the 3x3 blocks or the whole 4x4 poses; the translation is ignored.
-    """
-    R = np.asarray(Ra, dtype=float)[:3, :3].T @ np.asarray(Rb, dtype=float)[:3, :3]
-    return float(np.arccos(np.clip((np.trace(R) - 1.0) / 2.0, -1.0, 1.0)))
 
 
 def rotation_bound_rad(a, b, revolute=None) -> float:
