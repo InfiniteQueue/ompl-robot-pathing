@@ -88,7 +88,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from . import treetrace
+from . import candidates, treetrace
 from .cell import Cell
 from .planning import PlanningError
 
@@ -169,6 +169,16 @@ class JointBudget:
     its third halving lands just under 3/8 and the stricter rule would never try it.  Any
     station between half a check step and a whole one gets exactly three; a shorter one,
     from an extend that was already short, gets fewer.
+
+    ``candidates`` is how many nodes one sample may be grown from, the nearest first --
+    see :mod:`weldpath.candidates`.  When the nearest node moves less than one full
+    station -- nothing, or only a shortened one -- the next is taken from the nodes near
+    the sample, at least ``candidate_spacing_rad`` from every node tried at it, ranked by
+    distance over how far that node's extends have got.  Every node gained is kept.  The
+    connect does the same with its target: when a step towards the far tree's node keeps
+    nothing it turns to another of the far tree's nodes, chosen the same way, rather than
+    giving up.  A step that kept only a shortened station still carries on towards the
+    same node, which is how a connect creeps along a slot.  1 is the nearest node alone.
     """
     seconds: float = 20.0           # wall clock before one gun opening is abandoned
     process_seconds: float = 20.0   # wall clock on better routes, once one is found
@@ -181,6 +191,8 @@ class JointBudget:
     weights: tuple | None = None    # per-joint scaling before the metric; None is unit
     j2_bias: float = 2.0            # joint 2's share of an extend, stretched; 1 is none
     min_step_rad: float = float(np.radians(3.0) / 8)  # retried first stations halve to this
+    candidates: int = 3             # nodes one sample may grow from, the nearest first
+    candidate_spacing_rad: float = 0.2  # how far apart in the metric those nodes must be
     seed: int = 0
 
     @property
@@ -208,12 +220,18 @@ class _Tree:
         self.nodes: list[_Node] = [_Node(root_q, -1)]
         self.w = weights
         self._q = np.empty((16, len(root_q)), dtype=float)
+        # Per node: extends tried from it, and the sum of how far each got as a share of
+        # how far it set out to go -- the record :mod:`weldpath.candidates` ranks by.
+        self._tries = np.zeros(16, dtype=float)
+        self._gain = np.zeros(16, dtype=float)
         self._n = 0
         self._push(root_q)
 
     def _push(self, q: np.ndarray) -> None:
         if self._n == len(self._q):
             self._q = np.vstack([self._q, np.empty_like(self._q)])
+            self._tries = np.concatenate([self._tries, np.zeros_like(self._tries)])
+            self._gain = np.concatenate([self._gain, np.zeros_like(self._gain)])
         self._q[self._n] = q
         self._n += 1
 
@@ -223,11 +241,31 @@ class _Tree:
         self._push(q)
         return len(self.nodes) - 1
 
-    def nearest(self, q: np.ndarray) -> int:
+    def distances(self, q: np.ndarray) -> np.ndarray:
+        """Every node's distance to ``q`` in the search's metric, in node order."""
         d = np.abs(self._q[:self._n] - q)
         if self.w is not None:
             d = d * self.w
-        return int(np.argmin(np.max(d, axis=1)))
+        return np.max(d, axis=1)
+
+    def nearest(self, q: np.ndarray) -> int:
+        return int(np.argmin(self.distances(q)))
+
+    def record(self, index: int, progress: float | None) -> None:
+        """Note one extend from ``index`` that got ``progress`` of its way, 0 to 1."""
+        if progress is not None:
+            self._tries[index] += 1.0
+            self._gain[index] += min(max(float(progress), 0.0), 1.0)
+
+    def records(self) -> tuple[np.ndarray, np.ndarray]:
+        """Extends tried from each node and their summed progress, for the failure view."""
+        return self._tries[:self._n].copy(), self._gain[:self._n].copy()
+
+    def candidate(self, q: np.ndarray, tried: list[int], spacing: float) -> int | None:
+        """The next node to grow from towards ``q``, after ``tried`` -- see ``candidates``."""
+        return candidates.next_candidate(
+            self.distances(q), tried, [self.distances(self._q[t]) for t in tried],
+            self._tries[:self._n], self._gain[:self._n], spacing)
 
     def route_from_root(self, index: int) -> list[np.ndarray]:
         """The waypoints from this tree's root down to ``index``, in that order."""
@@ -254,7 +292,7 @@ def _span(a: np.ndarray, b: np.ndarray, w: np.ndarray | None) -> float:
 def _steer(cell: Cell, max_step: float, budget: JointBudget, w: np.ndarray | None,
            q_from: np.ndarray, q_to: np.ndarray,
            reach_rad: float, exact: bool = False,
-           tally: dict | None = None) -> list[np.ndarray] | None:
+           report: dict | None = None) -> list[np.ndarray] | None:
     """Drive the joint vector along the chord towards ``q_to``, as far as it will go.
 
     Returns the stations it reached, ``q_from`` pinned first, or ``None`` when it could not
@@ -267,11 +305,20 @@ def _steer(cell: Cell, max_step: float, budget: JointBudget, w: np.ndarray | Non
     between two samples, and a loop over bare state tests would not have it.  The station
     shared by two consecutive pieces is tested twice and costs nothing the second time --
     ``Cell.in_collision`` remembers its verdict per state.
+
+    ``report``, where given, is filled with what the caller needs to rank the node it
+    grew from: ``short``, whether the extend's only station is a shortened one, and
+    ``progress``, the share of the way to ``min(reach_rad, span)`` it got -- 0 when it
+    kept nothing, and ``None`` when there was nowhere to go.
     """
+    if report is not None:
+        report.update(short=False, progress=0.0)
     q_from = np.asarray(q_from, dtype=float)
     d = np.asarray(q_to, dtype=float) - q_from
     span = _span(q_from, q_to, w)
     if span < 1e-12:
+        if report is not None:
+            report["progress"] = None
         return None
 
     t = min(1.0, reach_rad / span)
@@ -313,8 +360,7 @@ def _steer(cell: Cell, max_step: float, budget: JointBudget, w: np.ndarray | Non
         current = q
 
     # Nothing cleared, so the first station was too long a move for where the tree stands:
-    # try shorter ones along the same chord -- ``budget.min_step_rad``.  ``tally`` counts
-    # the ones taken, for the search's log line.
+    # try shorter ones along the same chord -- ``budget.min_step_rad``.
     if len(chain) == 1 and budget.min_step_rad > 0.0:
         frac, size = dt, raw / n
         while size > budget.min_step_rad + 1e-12:
@@ -323,8 +369,8 @@ def _steer(cell: Cell, max_step: float, budget: JointBudget, w: np.ndarray | Non
             if cell.within_limits(q) and not cell.segment_collides(q_from, q,
                                                                    max_step=max_step):
                 chain.append(q)
-                if tally is not None:
-                    tally["short"] = tally.get("short", 0) + 1
+                if report is not None:
+                    report["short"] = True
                 break
 
     # The node this extend offers is ``chain[-1]`` and a node is a stop, so trailing
@@ -342,7 +388,17 @@ def _steer(cell: Cell, max_step: float, budget: JointBudget, w: np.ndarray | Non
                 break
             chain.pop()
 
-    return chain if len(chain) > 1 else None
+    if len(chain) < 2:
+        if report is not None:
+            report["short"] = False
+        return None
+    if report is not None:
+        # The share of the chord reached, against the share this extend set out to take;
+        # an overshoot past the stop band can make it more than 1, which counts as 1.
+        raw_d = float(np.max(np.abs(d)))
+        s = float(np.max(np.abs(chain[-1] - q_from))) / raw_d if raw_d > 0 else 0.0
+        report["progress"] = min(1.0, s / t) if t > 0 else 0.0
+    return chain
 
 
 # ---------------------------------------------------------------------------
@@ -435,29 +491,56 @@ def plan_joint(cell: Cell, qa: np.ndarray, qb: np.ndarray, *,
     goal = _Tree(qb, w)
     a, b = start, goal
     forward = True                          # whether `a` is still the start tree
-    # Shortened first stations taken, per tree, under ``budget.min_step_rad``.
+    # Per tree, for the log line: nodes owed to a shortened first station, candidates
+    # tried after the nearest and how many of those grew, and connect targets switched.
     tallies = {True: {}, False: {}}
+    box = _box(cell, qa, qb, budget)
+    tries = max(1, int(budget.candidates))
+
+    def note(key: str) -> None:
+        tallies[forward][key] = tallies[forward].get(key, 0) + 1
 
     iters = 0
     while iters < budget.max_iters and time.perf_counter() < deadline:
         iters += 1
         aimed = rng.uniform() < budget.goal_bias
-        target = b.nodes[0].q if aimed else _sample(rng, cell, qa, qb, budget)
+        drawn = b.nodes[0].q if aimed else _sample(rng, cell, qa, qb, budget)
 
-        i = a.nearest(target)
-        if not aimed:
-            # The nearest node is chosen for the sample as drawn; only the direction the
-            # extend sets off in is changed.  No draw depends on it, so a seed still
-            # replays the same sample sequence -- what each iteration aimed at is the
-            # sample with joint 2 stretched from its nearest node.
-            target = _stretch(a.nodes[i].q, target, *_box(cell, qa, qb, budget),
-                              budget.j2_bias)
-        chain = _steer(cell, max_step, budget, w, a.nodes[i].q, target,
-                       budget.extend_rad, tally=tallies[forward])
-        if chain is None:
+        # The nearest node first, then -- while what was grown is less than one full
+        # station -- other nodes near the sample: see ``JointBudget.candidates``.
+        tried: list[int] = []
+        new = None
+        for c in range(tries):
+            i = (a.nearest(drawn) if c == 0
+                 else a.candidate(drawn, tried, budget.candidate_spacing_rad))
+            if i is None:
+                break
+            tried.append(i)
+            target = drawn
+            if not aimed:
+                # Each node is chosen for the sample as drawn; only the direction the
+                # extend sets off in is changed.  No draw depends on it, so a seed still
+                # replays the same sample sequence -- what each iteration aimed at is the
+                # sample with joint 2 stretched from the node it grew from.
+                target = _stretch(a.nodes[i].q, drawn, *box, budget.j2_bias)
+            got: dict = {}
+            chain = _steer(cell, max_step, budget, w, a.nodes[i].q, target,
+                           budget.extend_rad, report=got)
+            a.record(i, got["progress"])
+            if c > 0:
+                note("extra")
+            if chain is None:
+                continue
+            new = a.add(chain[-1], i)
+            if got["short"]:
+                note("short")
+            if c > 0:
+                note("grew")
+            if not got["short"]:
+                break
+        if new is None:
             a, b, forward = b, a, not forward
             continue
-        new = a.add(chain[-1], i)
 
         # The connect half: reach for the other tree from where we just landed, over and
         # over, which is what makes the two meet in a handful of extends rather than
@@ -465,14 +548,29 @@ def plan_joint(cell: Cell, qa: np.ndarray, qb: np.ndarray, *,
         # unambiguous -- the far node *is* a configuration, so arriving at it is arriving,
         # with no pose that two branches could both answer and no standstill move left to
         # check.
+        #
+        # A step that keeps nothing turns to another of the far tree's nodes, up to
+        # ``candidates`` targets in all, chosen as a sample's candidates are.
         j = b.nearest(a.nodes[new].q)
+        targets = [j]
         cursor, cursor_index = a.nodes[new].q, new
         while time.perf_counter() < deadline:
             far = b.nodes[j].q
+            got = {}
             step = _steer(cell, max_step, budget, w, cursor, far, budget.extend_rad,
-                          exact=True, tally=tallies[forward])
+                          exact=True, report=got)
+            a.record(cursor_index, got["progress"])
             if step is None:
-                break
+                if len(targets) >= tries:
+                    break
+                j = b.candidate(cursor, targets, budget.candidate_spacing_rad)
+                if j is None:
+                    break
+                targets.append(j)
+                note("switch")
+                continue
+            if got["short"]:
+                note("short")
             cursor_index = a.add(step[-1], cursor_index)
             cursor = step[-1]
             if _span(cursor, far, w) > 1e-9:
@@ -483,7 +581,7 @@ def plan_joint(cell: Cell, qa: np.ndarray, qb: np.ndarray, *,
             if log:
                 log(f"      joint tree: joined after {iters} samples, "
                     f"{len(start.nodes) + len(goal.nodes)} nodes, {len(route)} states"
-                    f"{_short_note(budget, tallies)}")
+                    f"{_note(budget, tallies)}")
             return _checked(cell, route, max_step, qa, qb)
 
         a, b, forward = b, a, not forward
@@ -492,15 +590,25 @@ def plan_joint(cell: Cell, qa: np.ndarray, qb: np.ndarray, *,
                     opening=cell.opening_mm())
     raise PlanningError(
         f"joint tree: no route after {iters} samples and {budget.seconds:g}s "
-        f"({len(start.nodes)} and {len(goal.nodes)} nodes{_short_note(budget, tallies)})")
+        f"({len(start.nodes)} and {len(goal.nodes)} nodes{_note(budget, tallies)})")
 
 
-def _short_note(budget: JointBudget, tallies: dict) -> str:
-    """How many nodes each tree owes to a shortened first station, or nothing when off."""
-    if budget.min_step_rad <= 0.0:
-        return ""
-    return (f"; {tallies[True].get('short', 0)} and {tallies[False].get('short', 0)} "
-            f"from shortened first stations")
+def _note(budget: JointBudget, tallies: dict) -> str:
+    """The log line's account of shortened stations and extra candidates, per tree.
+
+    Each figure is the start tree's and then the goal tree's.  Parts whose setting is off
+    are left out, so a run with both off reads as it did before either existed.
+    """
+    def pair(key: str) -> str:
+        return f"{tallies[True].get(key, 0)} and {tallies[False].get(key, 0)}"
+
+    out = ""
+    if budget.min_step_rad > 0.0:
+        out += f"; {pair('short')} from shortened first stations"
+    if budget.candidates > 1:
+        out += (f"; {pair('extra')} extra candidates, {pair('grew')} of which grew, "
+                f"{pair('switch')} connect targets switched")
+    return out
 
 
 def _join(a: _Tree, ia: int, b: _Tree, ib: int, forward: bool,

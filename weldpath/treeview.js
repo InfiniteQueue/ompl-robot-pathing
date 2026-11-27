@@ -377,7 +377,7 @@ for (const t of (DATA.trees || [])) {
     name: t.name === 'start' ? 'tree from the start' : 'tree from the goal',
     key: t.name, solve: s, colour: solveColour(s, t.name),
     count: t.count, tcp: t.tcp, clearance: t.clearance, pose: t.pose,
-    q: t.q, parent: t.parent, edges: t.edges,
+    q: t.q, parent: t.parent, edges: t.edges, tries: t.tries, progress: t.progress,
     on: SOLVES.length <= 1 || s === biggest,
   });
 }
@@ -712,6 +712,14 @@ function showPicked() {
   if (gun !== undefined && gun !== null)
     pairs.push(['gun opening', `${gun} ${DATA.units}`]);
   if (set.parent) pairs.push(['parent', set.parent[index] < 0 ? 'root' : set.parent[index]]);
+  /* How far this node's extends got, which is what the search ranks a node by when its
+   * nearest node could not move. Absent from files written before it was recorded. */
+  if (set.tries) {
+    const tried = set.tries[index] || 0;
+    const prog = set.progress ? set.progress[index] : null;
+    pairs.push(['extends', tried === 0 ? 'none tried from here'
+      : `${tried} tried, ${Math.round(100 * prog)}% of the way on average`]);
+  }
   const p = set.tcp[index];
   pairs.push(['tool', `${p[0]}, ${p[1]}, ${p[2]}`]);
   readout.appendChild(rows(pairs));

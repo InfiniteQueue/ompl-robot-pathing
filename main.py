@@ -338,6 +338,25 @@ def build_parser() -> argparse.ArgumentParser:
                         "default --check-step-mm. Has no effect under --check-step-mm 0. "
                         "The log line says how many nodes each tree owes to it. 0 is off "
                         "(default: %(default)g)")
+    #CARTESIAN TREE: GROW A SAMPLE FROM ANOTHER NODE WHEN THE NEAREST CANNOT MOVE
+    p.add_argument("--cartesian-candidates", type=int, default=3, metavar="N",
+                   help="how many nodes of the Cartesian tree one sample may be grown "
+                        "from. The nearest node goes first, as it always has; when it "
+                        "moves less than one full station -- nothing, or only a shortened "
+                        "one -- the next is taken from the nodes near the sample, at least "
+                        "--cartesian-candidate-spacing-mm from every node already tried, "
+                        "ranked by distance over how far that node's extends have got. A "
+                        "node wrapped round a panel is usually the nearest and rarely the "
+                        "one that can move. The connect does the same with its target when "
+                        "a step keeps nothing. Draws no random numbers, so a seed replays "
+                        "the same samples. 1 is the nearest node alone "
+                        "(default: %(default)s)")
+    p.add_argument("--cartesian-candidate-spacing-mm", type=float, default=40.0,
+                   metavar="MM",
+                   help="how far apart in the Cartesian tree's metric -- tool travel plus "
+                        "turn at the orientation weight -- the nodes one sample is grown "
+                        "from must be. Nodes close together tend to be boxed in the same "
+                        "way (default: %(default)g)")
     #GIVE THE OUT-OF-BAND PART OF A CARTESIAN ROUTE BACK TO OMPL
     p.add_argument("--cartesian-recut", type=boolean, nargs="?", const=True, default=True,
                    metavar="BOOL",
@@ -453,6 +472,24 @@ def build_parser() -> argparse.ArgumentParser:
                         "default is three halvings of the default --check-step-deg. The "
                         "log line says how many nodes each tree owes to it. 0 is off "
                         "(default: %(default)g)")
+    #JOINT TREE: GROW A SAMPLE FROM ANOTHER NODE WHEN THE NEAREST CANNOT MOVE
+    p.add_argument("--joint-tree-candidates", type=int, default=3, metavar="N",
+                   help="how many nodes of the joint tree one sample may be grown from. "
+                        "The nearest node goes first, as it always has; when it moves "
+                        "less than one full station -- nothing, or only a shortened one -- "
+                        "the next is taken from the nodes near the sample, at least "
+                        "--joint-tree-candidate-spacing-rad from every node already tried, "
+                        "ranked by distance over how far that node's extends have got. A "
+                        "node wrapped round a panel is usually the nearest and rarely the "
+                        "one that can move. The connect does the same with its target when "
+                        "a step keeps nothing. Draws no random numbers, so a seed replays "
+                        "the same samples. 1 is the nearest node alone "
+                        "(default: %(default)s)")
+    p.add_argument("--joint-tree-candidate-spacing-rad", type=float, default=0.2,
+                   metavar="RAD",
+                   help="how far apart, as the largest single joint's difference, the "
+                        "nodes one joint tree sample is grown from must be. Nodes close "
+                        "together tend to be boxed in the same way (default: %(default)g)")
     #HOW MANY GUN OPENINGS A TRANSIT IS PLANNED OVER
     p.add_argument("--min-gun-openings", type=int, default=5, metavar="N",
                    help="gun openings a transit is planned over in phase one. The runs of "
@@ -1543,6 +1580,9 @@ def _run(args: argparse.Namespace, directory: str) -> int:
                                   wide_box_mm=args.cartesian_wide_box_mm,
                                   tilt_deg=args.cartesian_tilt_deg,
                                   min_step_mm=max(args.cartesian_min_step_mm, 0.0),
+                                  candidates=max(args.cartesian_candidates, 1),
+                                  candidate_spacing_mm=max(
+                                      args.cartesian_candidate_spacing_mm, 0.0),
                                   recut=args.cartesian_recut),
         # ``None`` when --joint-tree is false, which is what ``_Sampler`` reads to decide
         # whether to call OMPL at all -- so the flag being off leaves that path byte for
@@ -1552,7 +1592,10 @@ def _run(args: argparse.Namespace, directory: str) -> int:
                                        if args.joint_tree_margin_rad > 0.0 else None),
                            j2_bias=args.joint_tree_j2_bias,
                            min_step_rad=math.radians(max(args.joint_tree_min_step_deg,
-                                                         0.0)))
+                                                         0.0)),
+                           candidates=max(args.joint_tree_candidates, 1),
+                           candidate_spacing_rad=max(
+                               args.joint_tree_candidate_spacing_rad, 0.0))
                if args.joint_tree else None),
         fallback_runs=args.fallback_runs,
         segment_seconds=args.segment_minutes * 60.0,

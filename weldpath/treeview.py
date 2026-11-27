@@ -304,8 +304,19 @@ def _tree(cell, man, tree, links: list[str], limit: int, step: float, log) -> di
             path.append([round(float(v), _POS_DP) for v in p])
         edges.append({"a": int(node.parent), "b": int(i), "path": path})
 
-    return {"count": n, "q": out_q, "parent": out_parent, "clearance": out_clr,
-            "tcp": out_tcp, "pose": out_pose, "edges": edges}
+    out = {"count": n, "q": out_q, "parent": out_parent, "clearance": out_clr,
+           "tcp": out_tcp, "pose": out_pose, "edges": edges}
+    # How far each node's extends got -- the record ``weldpath.candidates`` ranks by --
+    # where the tree keeps one: ``tries`` extends from it, and their mean ``progress``,
+    # 0 to 1, or None for a node never extended from.  Optional, so an older viewer reads
+    # the file as before and a newer one reads an older file without it.
+    records = getattr(tree, "records", None)
+    if records is not None:
+        tries, gain = records()
+        out["tries"] = [int(t) for t in tries]
+        out["progress"] = [round(float(g) / float(t), 3) if t > 0 else None
+                           for t, g in zip(tries, gain)]
+    return out
 
 
 def _chord(cell, man, qa: np.ndarray, qb: np.ndarray, links: list[str],
