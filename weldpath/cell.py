@@ -360,6 +360,16 @@ class Cell:
         self.gun_value = self.man.gun_joint_value(opening_mm)
         self._state = None
 
+    def opening_mm(self) -> float | None:
+        """The opening the gun is held at, in manifest units; ``None`` with no gun joint.
+
+        Read back off the joint value, so it says what is being collided against whoever
+        set it, including a caller that entered no :meth:`gun_opening` block.
+        """
+        if not self.gun_joint_name:
+            return None
+        return float(self.man.gun_opening(self.gun_value))
+
     @contextlib.contextmanager
     def gun_opening(self, opening_mm: float | None):
         """Plan a stretch of motion with the gun held at a given opening.

@@ -329,6 +329,12 @@ def _chord(cell, man, qa: np.ndarray, qb: np.ndarray, links: list[str],
     return {"q": out_q, "tcp": out_tcp, "clearance": out_clr, "pose": out_pose}
 
 
+def _note_opening(entry: dict, opening) -> None:
+    """Put a gun opening in ``entry``, or nothing where there is none to name."""
+    if opening is not None:
+        entry["gun_opening_mm"] = round(float(opening), 3)
+
+
 def write_app(directory: str, log=print) -> str | None:
     """Put the viewer itself in ``directory``, overwriting an older copy.
 
@@ -398,7 +404,11 @@ def write(cell, man, directory: str, *, segment: str, failure: str | None,
         # a locator has none -- that is what it failed on -- and the file is written anyway,
         # so this cannot be allowed to be the thing that stops it.
         if qa is not None and qb is not None:
-            data["chord"] = _chord(cell, man, qa, qb, links, chord_samples)
+            # At the segment's arrival opening, and saying which: the chord has no
+            # search of its own to take one from.
+            with cell.gun_opening(opening):
+                data["chord"] = _chord(cell, man, qa, qb, links, chord_samples)
+                _note_opening(data["chord"], cell.opening_mm())
         # Flattened to trees before the budget is split, so the apportionment is one call
         # over the whole file rather than a budget handed down and divided twice.
         flat = []
@@ -435,11 +445,17 @@ def write(cell, man, directory: str, *, segment: str, failure: str | None,
             seed = getattr(search, "seed", None)
             if seed is not None:
                 entry["seed"] = int(seed)
+            _note_opening(entry, getattr(search, "opening", None))
             data["solves"].append(entry)
         for (s, name, tree), share in zip(flat, shares):
-            data["trees"].append({"solve": s, "name": name,
-                                  **_tree(cell, man, tree, links, share,
-                                          check_step, log)})
+            # **Each tree is read back at the opening it was searched at.**  The baked
+            # poses, the clearances and a joint tree's tool path all move with the gun,
+            # and at any one opening for the whole file they would show contacts a search
+            # never saw and clearances it never had.
+            with cell.gun_opening(getattr(kept[s], "opening", None)):
+                data["trees"].append({"solve": s, "name": name,
+                                      **_tree(cell, man, tree, links, share,
+                                              check_step, log)})
         baked = sum(sum(1 for p in t["pose"] if p is not None) for t in data["trees"])
         if data["solves"]:
             kinds = data["kinds"]

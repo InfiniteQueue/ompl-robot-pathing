@@ -769,9 +769,11 @@ to search; none of them says why a particular transit could not be solved, and t
 only say that the search returned no solution. So when a segment fails, `--treeview` writes
 the
 search into the study directory, beside the manifest it was read from, as a page that opens
-on a double click — no server, no install, nothing fetched. It shows the cell as the planner collided against it, the
-trees the segment built, each node coloured by how much clearance the robot had
-there, and the robot itself — arm and gun — wherever a node is clicked.
+on a double click — no server, no install, nothing fetched. It shows the cell as the planner
+collided against it, the trees the segment built, each node coloured by how much clearance the
+robot had there, and the robot itself — arm and gun — wherever a node is clicked. Each search
+records the gun opening it ran at: the panel names it, and that search's poses and clearances
+are read with the gun there. The straight chord is drawn at the segment's arrival opening.
 
 **Both searches are shown, and the viewer says which is which.** A segment can run the
 Cartesian tree on the direct transit and the joint tree (`--joint-tree`) in the sampling

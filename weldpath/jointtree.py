@@ -382,7 +382,8 @@ def plan_joint(cell: Cell, qa: np.ndarray, qb: np.ndarray, *,
             if _span(cursor, far, w) > 1e-9:
                 continue
             route = _join(a, cursor_index, b, j, forward, max_step)
-            treetrace.offer(label, start, goal, "joint", seed=budget.seed)
+            treetrace.offer(label, start, goal, "joint", seed=budget.seed,
+                            opening=cell.opening_mm())
             if log:
                 log(f"      joint tree: joined after {iters} samples, "
                     f"{len(start.nodes) + len(goal.nodes)} nodes, {len(route)} states")
@@ -390,7 +391,8 @@ def plan_joint(cell: Cell, qa: np.ndarray, qb: np.ndarray, *,
 
         a, b, forward = b, a, not forward
 
-    treetrace.offer(label, start, goal, "joint", seed=budget.seed)
+    treetrace.offer(label, start, goal, "joint", seed=budget.seed,
+                    opening=cell.opening_mm())
     raise PlanningError(
         f"joint tree: no route after {iters} samples and {budget.seconds:g}s "
         f"({len(start.nodes)} and {len(goal.nodes)} nodes)")
