@@ -346,9 +346,10 @@ const KIND = { cartesian: 'cartesian tree', joint: 'joint tree' };
 const kindOf = info => (info && info.kind) ? (KIND[info.kind] || info.kind) : '';
 /* The seed, where the file carries one -- older files do not, so this reads as blank
  * rather than as "seed undefined".  Worth showing beside every search because each
- * one is deterministic in its seed: two searches reading the same number drew the
- * same configurations in the same order, whatever their labels say, and the only
- * thing that can differ between them is where the geometry stopped an extend. */
+ * one is deterministic in its seed: two joint searches reading the same number drew
+ * the same configurations in the same order, whatever their labels say, and differ only
+ * in where the geometry stopped an extend.  Two cartesian searches agree only until an
+ * extend first needs scattered IK seeds, which are drawn from the same stream. */
 const seedOf = info => (info && info.seed !== undefined && info.seed !== null)
   ? `seed ${info.seed}` : '';
 /* The biggest search is the one shown first.  Every search is in the file and one click

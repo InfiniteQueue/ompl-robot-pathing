@@ -61,7 +61,7 @@ class CartesianBudget:
     """How hard the tree searches, and how far it reaches at a time.
 
     **The three time and count budgets are per gun opening, not per transit.**  The gun
-    is part of the shape being steered around -- a tip 200 mm open sweeps a corridor a
+    is part of the shape being steered around -- a tip 150 mm open sweeps a corridor a
     closed one never enters -- so a search that failed says something about the opening it
     ran at and nothing about any other.  ``seconds`` is what one opening gets to produce a
     first route before it is abandoned, ``process_seconds`` what that opening gets
@@ -144,10 +144,12 @@ class _Tree:
     Distance is tool travel plus turn, the turn converted to millimetres by
     ``orient_weight_mm_per_rad`` so the two are commensurate.  The rotation part is scored
     by the Frobenius distance between the rotation matrices rather than by the angle
-    itself: the two are monotonically related -- ``|Ra - Rb|_F = 2 sqrt(2) sin(theta/2)``
-    -- and the Frobenius form is one vectorised subtraction over the whole tree, where the
-    angle needs a trace and an atan2 per node.  Nearest is a ranking, so a monotone
-    substitute for the metric ranks identically.
+    itself -- ``|Ra - Rb|_F = 2 sqrt(2) sin(theta/2)`` -- because that is one vectorised
+    subtraction over the whole tree, where the angle needs a trace and an atan2 per node.
+    It is a substitute and not the metric.  Scaled by ``1 / sqrt(2)`` it matches the
+    weighted angle for small turns, but it grows as ``2 sin(theta/2)`` rather than as
+    ``theta``, so a half turn reads 2 where the angle reads pi; added to the travel term,
+    large turns are charged rather less against travel than the weight says.
     """
 
     def __init__(self, root_q: np.ndarray, root_pose: np.ndarray, w_mm_per_rad: float):
@@ -277,11 +279,12 @@ def _sample(rng: np.random.Generator, pa: np.ndarray, pb: np.ndarray,
     preference about detours.
 
     ``budget.box`` is a second, wider box offered by the caller, and what is sampled is
-    the **union** of the two.  Replacing the endpoint box outright would be the obvious
-    reading of "a wider box", and it is wrong in one case that matters: a box drawn round
-    the fixture need not contain an endpoint, and a search whose samples never come near
-    the place it has to reach is worse off than one with no extra room at all.  A union
-    can only add.
+    the **smallest box enclosing both** -- a superset of their union, which is not itself
+    a box.  Replacing the endpoint box outright would be the obvious reading of "a wider
+    box", and it is wrong in one case that matters: a box drawn round the fixture need not
+    contain an endpoint, and a search whose samples never come near the place it has to
+    reach is worse off than one with no extra room at all.  Enclosing both can only add,
+    and being a box it keeps the hull argument above intact.
     """
     lo = np.minimum(pa[:3, 3], pb[:3, 3]) - budget.margin_mm
     hi = np.maximum(pa[:3, 3], pb[:3, 3]) + budget.margin_mm

@@ -168,10 +168,10 @@ class Manifest:
 
         The TCP of a weld gun sits at the electrode faces, so it is the point whose travel
         *is* the opening.  Measuring the arm from the manifest rather than hardcoding it
-        means a different gun needs no code change; for the supplied cell it comes out at
-        515 mm, giving a 205 mm stroke over the joint's 0.40 rad of travel.
+        means a different gun needs no code change.  Across the studies to hand it comes
+        out at 499.8 or 529.8 mm, a 164.2 or 174.3 mm stroke over the joint's 0.33 rad.
 
-        Two approximations are known and deliberately accepted here.  A quoted opening is
+        One approximation is known and deliberately accepted here.  A quoted opening is
         really the TCP-to-tip distance measured *along the TCP's z axis*, down to the tip's
         lowest point -- which the rounding of the tip puts below its end -- whereas this
         treats it as the chord swept by the TCP itself.  Measured against the tip mesh the
@@ -193,8 +193,9 @@ class Manifest:
         The manifest states openings as a length while the joint is now an angle, so this
         is the conversion between them.  The electrode gap is the straight-line distance
         between the moving electrode and its closed position, i.e. the chord of the arc
-        rather than the arc itself -- a 1.3% difference at full travel, but the chord is
-        the one that is physically the gap.  A prismatic gun keeps the direct mapping.
+        rather than the arc itself -- 0.46% apart at full travel on the studies to hand,
+        but the chord is the one that is physically the gap.  A prismatic gun keeps the
+        direct mapping.
         """
         j = self.gun_joint
         if j is None:

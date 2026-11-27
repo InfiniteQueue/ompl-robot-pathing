@@ -20,9 +20,9 @@ where a worker's whole private cost is its own broadphase proxies and its own ca
 **What is parallel is attempts, never one attempt.**  Every search and every polish here is
 a loop that reads what the last iteration left, so nothing inside one of them is safe to
 split.  What is independent is the *attempts*: a tree search at one gun opening knows
-nothing about the one at another, and a polish run from one seed knows nothing about the
-run from the next.  Those already existed as a set and were already ranked as a set -- this
-runs that set at once rather than one after another.
+nothing about the one at another, and one segment's refinement knows nothing about the
+next segment's.  Those already existed as a set and were already ranked or assembled as a
+set -- this runs that set at once rather than one after another.
 
 **The log stays in the order the attempts were submitted.**  A parallel phase whose lines
 interleaved would be worse than a slower one: this program's log is read as a narrative,
@@ -76,8 +76,8 @@ def configure(value: int) -> int:
     """Resolve ``--workers`` and hold it for the run.  Returns what it resolved to.
 
     ``0`` is auto: one thread per core bar one, capped at :data:`MAX_WORKERS`.  The core
-    left out is not spare -- the parent thread ranks and refines what the attempts return,
-    and the rest of the machine belongs to whoever is using it.
+    left out is not spare -- the parent thread replays the buffers and ranks or assembles
+    what the attempts return, and the rest of the machine belongs to whoever is using it.
     """
     global _workers
     if value and int(value) > 0:

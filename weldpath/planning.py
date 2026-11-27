@@ -1,14 +1,20 @@
-"""Motion planning: freespace transits, linear weld approach/depart, and path reduction.
+"""Motion planning: freespace transits, linear motion near the parts, and path reduction.
 
-Freespace transits go through OMPL, but only after a direct joint-space move has been
-ruled out -- most transits in a fixtured cell are clear, and a single joint move is both
-faster to execute and cleaner on the controller than a sampled path.
+Freespace transits go to the searches -- the sampling planner's slot, run by
+:mod:`weldpath.jointtree` under ``--joint-tree`` (the default) or by OMPL, and the
+Cartesian tree where the near-panel band is in force -- but only after a direct
+joint-space move has been ruled out: most transits in a fixtured cell are clear, and a
+single joint move is both faster to execute and cleaner on the controller than a sampled
+path.
 
 OMPL's default ``longest_valid_segment_length`` is 0.005 rad.  With convex collision
 geometry a discrete check costs a few milliseconds, so that setting spends about a second
 of collision checking per tree edge and the planner exhausts its time budget before it
 finds anything.  Coarsening it to a few hundredths of a radian is what makes the sampling
-planner usable here; it stays well inside the manifest's contact tolerance.
+planner usable here.  It is not inside the manifest's contact tolerance: at 0.025 rad one
+sub-step can carry the tool tens of millimetres (see ``--segment-length-rad``), and what
+the planner steps over is caught afterwards by this module's own finer check -- see
+``_route_fault``.
 """
 from __future__ import annotations
 
@@ -49,14 +55,16 @@ class MotionModel:
     """Which profile governs a move, and what that profile forbids and costs.
 
     The profile is **not** stored against a waypoint.  It is derived from the two states a
-    move runs between: the move is linear when either end is inside the panel band.  That
+    move runs between: the move is linear when either end is inside the panel band and its
+    ends agree on every joint's turn number -- see :meth:`motion`.  That
     is what makes it survive the optimisation passes -- shortcut and polish move points
     around, and a waypoint relocated out of the band changes the profile of its own two
     moves with it, with nothing to invalidate and no bookkeeping to get wrong.
 
     It also gives the marking the output wants for free.  A waypoint is reached by exactly
     one move, and that move is linear if the waypoint is in the band or the one before it
-    was -- "ends in the region, or was moved to from a point in the region".
+    was, the turn rule permitting -- "ends in the region, or was moved to from a point in
+    the region".
 
     With no zone in force every move is ``PTP`` and every method here reduces to the plain
     joint-space one it wraps, so the un-zoned path through the planner is unchanged.
@@ -79,7 +87,7 @@ class MotionModel:
         self.zone = zone if (zone is not None and zone.enabled) else None
         self.pinned = pinned
         # One clearance query per distinct state: the query loads a joint state into the
-        # environment, which costs far more than everything else these passes do.
+        # state solver, which costs far more than everything else these passes do.
         self._near: dict[bytes, bool] = {}
         # The same, read against the wider introduce limit rather than the band.
         self._reach: dict[bytes, bool] = {}
@@ -282,7 +290,7 @@ class MotionModel:
         """The tool's orientation at a state, remembered.
 
         Forward kinematics here is not a matrix multiply: it pushes the joints into the
-        environment and rebuilds every link transform, the same load a collision test
+        state solver and rebuilds every link transform, the same load a collision test
         pays.  So this is cached exactly as ``near`` is, and keyed by the gun opening as
         well as the joint vector, since the tip the tool centre point sits on swings with
         it -- the same reason ``Cell.tcp_at`` keys its own cache that way.
@@ -305,7 +313,7 @@ class MotionModel:
         would be flown straight, and a joint move's reorientation is nobody's concern.
 
         The free bound comes first.  Measuring this is forward kinematics at both ends,
-        which loads a joint state into the environment, while ``rotation_bound_rad`` is
+        which loads a joint state into the state solver, while ``rotation_bound_rad`` is
         arithmetic on the two joint vectors and settles every move whose joints barely
         move -- which on a densified route is nearly all of them.  It can only err towards
         measuring, never towards passing a move it has not measured.
@@ -697,7 +705,7 @@ def simplify(model: MotionModel, path: list[np.ndarray], log=None) -> list[np.nd
     ``j``.  Deleting is always the faster of the two -- the direct move is no further on
     any joint than the detour, and it pays one pair of ramps instead of many -- so what
     decides it is the clearance penalty.  Reductions that push the route nearer the parts
-    are refused, which is what stops this pass, running last, from quietly undoing the
+    are refused, which is what stops this pass, running after it, from quietly undoing the
     standoff the shortcut pass just bought: the chord across a corner the robot took wide
     is quicker, collision free, and hard against the panel.
 
@@ -865,10 +873,10 @@ def polish(model: "MotionModel", path: list[np.ndarray], *, time_budget: float =
     legs that most need it.
 
     What it does not override is a caller declining the pass.  ``time_budget <= 0`` is not
-    a clock that ran out; it is ``--no-shortcut``, or a leg inside the two-leg fallback
-    search that is deferring its refinement to ``_refine_runs`` and may yet be discarded.
-    Those return untouched, and the leg that is kept meets the floor when it is really
-    refined.
+    a clock that ran out; it is ``--no-shortcut``, or a leg during the search, whose
+    refinement is deferred until every segment has been searched and which may yet be
+    discarded.  Those return untouched, and the leg that is kept meets the floor when it is
+    really refined, by ``_refine_runs``.
     """
     if len(path) < 3 or time_budget <= 0:
         return [np.asarray(p, dtype=float).copy() for p in path]
@@ -1226,13 +1234,14 @@ def _stand_off(cell: Cell, path: list[np.ndarray], *, opening: float | None,
     trial costs it the gun weight and nothing else, and the route it was planned with wins
     by construction.
 
-    Measured against the defaults, the trade is worth making where a route really does run
-    close.  The curve in force is :class:`SteppedPenalty`, ``--stepped-penalty`` being on by
-    default, so a state at 5 mm is charged 5.43x and the same state 2.5 mm further out
-    3.79x -- 30% off the time spent there, against the 1.5% the gun weight adds for 5 mm of
-    a 164 mm travel.  Quoting the power curve here instead, as this said until it was
-    measured, understated the pass by nearly three times: that curve spreads its range over
-    100 mm where the stepped one spends all of it inside 25.
+    Against the defaults, the trade is worth making where a route really does run close.
+    The curve in force is :class:`SteppedPenalty`, ``--stepped-penalty`` being on by
+    default, so a state at 5 mm is charged 4.50x and the same state 2.5 mm further out
+    1.41x -- 69% off the time spent there, against the 1.5% the gun weight adds for 5 mm of
+    a 164 mm travel.  (Recomputed 2026-11-26 for the stepped defaults set on 2026-11-05;
+    the 5.43x and 3.79x quoted here before were the curve as it stood until then.)  The
+    power curve spreads its range over 100 mm, where the stepped one spends all of it
+    inside 10.
 
     Returns the route to carry on with and the opening to fly it at.  The opening is part
     of the answer: the retreat and the opening are one trade, and shipping the backed-off
@@ -1352,17 +1361,17 @@ def _refine(model: "MotionModel", path: list[np.ndarray], *, shortcut_seconds: f
             check_step: float | None = None,
             deadline: "Deadline | None" = None, seed: int = 0,
             log=print) -> tuple[list[np.ndarray], float | None]:
-    """The whole post-processing chain, in the order the three passes need to run.
+    """The whole post-processing chain, in the order the passes need to run.
 
     Shortcutting reshapes the route while it is still dense, reduction picks which of those
     points are actually worth stopping at, and polishing then judges those stops under the
     time they really cost.
 
-    Both budgets are zero on a leg planned inside the two-leg fallback search, which is
-    trying gun openings in pairs and would otherwise refine legs it is about to discard.
-    Such a leg is refined once a pair is settled on, by ``_refine_runs``, so the pass is
-    deferred rather than skipped -- and it says so, since "0s, both spent in full" reads
-    as a budget that was consumed.
+    Both budgets are zero on every leg during the search: the planner defers the shortcut
+    and polish until every segment has been searched (``toolpath._refine_pending``), and a
+    leg found during the search may yet be discarded for the next candidate.  The leg that
+    ships is refined then, by ``_refine_runs``, so the pass is deferred rather than skipped
+    -- and it says so, since "0s, both spent in full" reads as a budget that was consumed.
 
     ``_stand_off`` runs between reducing and polishing, and is the one pass here that can
     change what the leg is *flown* at as well as where it goes, so the opening comes back
@@ -1375,7 +1384,7 @@ def _refine(model: "MotionModel", path: list[np.ndarray], *, shortcut_seconds: f
             f"stage, and the route may yet be discarded")
     else:
         log(f"      refining {len(path)} points: up to {shortcut_seconds:g}s shortcutting "
-            f"then {polish_seconds:g}s polishing, both spent in full")
+            f"then {polish_seconds:g}s polishing")
     # ``seed`` is what makes a second attempt at the same leg a different attempt.  Both
     # passes here draw -- shortcut picks the stretch to cut, polish the waypoint to move --
     # and both default to a fixed generator, so without this a repeat would walk the same
@@ -1603,8 +1612,8 @@ def shortcut(model: "MotionModel", path: list[np.ndarray], *, time_budget: float
 
     Cost is **time**, under the same joint velocity limits the output is scheduled with, so
     a wide J1 excursion is cut before a wrist rotation that covers the same angle far
-    faster; time spent near a panel is multiplied by
-    :class:`~weldpath.penalty.ClearancePenalty`.
+    faster; time spent near a panel is multiplied by the clearance penalty in force --
+    :class:`~weldpath.penalty.SteppedPenalty` by default.
 
     The path is densified first, so changes can land between the planner's own waypoints
     instead of only at them -- which is also why this pass counts *cruise* time and leaves
@@ -1750,8 +1759,9 @@ def _open_span(rng, n: int, refused: set[tuple[int, int]]) -> tuple[int, int] | 
 def _last_gain(progress: list[tuple[int, float, float]]) -> str:
     """When a pass last improved its route, for the end of its log line.
 
-    The budgets are wall clock and both passes spend theirs in full, so the one figure a
-    log could not give was how much of a budget was still buying anything.  A pass whose
+    The budgets are wall clock, and both passes spend theirs in full unless the shortcut
+    runs out of spans to try, so the one figure a log could not give was how much of a
+    budget was still buying anything.  A pass whose
     last gain came 20 s into 240 is saying its budget is twelve times what it used.
     """
     if not progress:
@@ -2085,10 +2095,11 @@ DEFAULT_PLANNING_TIME = 5.0
 # rather than beside that function because ``plan_freespace`` reads it as a default, and a
 # default is evaluated where the ``def`` is.  Bounded rather than exhaustive because the
 # failure it exists for is not always a property of the route: where the only way between
-# the two ends takes joint 5 through zero, every candidate is refused for the same reason
-# and each attempt costs a whole refinement.  Four is enough to get past a route whose
-# shape happened to be unlucky and few enough that a forced crossing is found out inside
-# one segment clock.
+# the two ends takes joint 5 through zero, every candidate is refused for the same reason.
+# An attempt is a densify, a reduction and a verification -- the shortcut and polish are
+# deferred until every segment is searched -- so it is cheap, but not free.  Four is
+# enough to get past a route whose shape happened to be unlucky and few enough that a
+# forced crossing is found out inside one segment clock.
 DEFAULT_FINISH_ATTEMPTS = 4
 # How far apart the seed blocks of two gun openings are kept.  A run's seed used to be
 # its position in one counter that ran across every opening, so which seed an opening got
@@ -2112,7 +2123,7 @@ class Deadline:
     """How long one segment's search may go on for, whatever it is doing.
 
     Every budget below this is a budget for a part of the search -- runs, seconds per run,
-    seconds of shortcutting -- and they multiply.  A transit that fails everywhere spends
+    gun openings, detour legs -- and they multiply.  A transit that fails everywhere spends
     its phase-one runs at each opening, then the Cartesian searches, then phase two, then
     the whole of that again through each fallback pose, then a solve for each ordered pair
     of openings at each of those poses.  Every one of those numbers is defensible on its
@@ -2182,8 +2193,10 @@ class OmplBudget:
     only stage that can choose at all.  Every run is spent whether or not earlier ones
     succeeded -- stopping at the first success is exactly what this phase exists not to do.
 
-    **Phase two is a search for any route at all**, and only runs when phase one came back
-    empty.  It stops at the first solution, there being nothing to choose between, and it
+    **Phase two is a search for any route at all.**  It is no longer a stage of a transit
+    -- see the note on its fields -- and runs where ``_Sampler.solve`` asks for it, after a
+    phase one that found nothing: the gap joins inside the Cartesian recut.  It stops at
+    the first solution, there being nothing to choose between, and it
     carries its own per-run budget: a transit that beat phase one is usually one where
     restarting the tree is the problem, so the time that helps is a longer single search
     rather than another shake of the sampler.
@@ -2268,9 +2281,10 @@ def _ompl_profile(segment_length: float,
     ``LVS_CONTINUOUS``.  The default samples states along each edge and tests each one,
     which is what lets a move step over a fixture: the resolution is
     ``longest_valid_segment_length``, a single distance in **joint** space, and how far
-    that carries the tool depends entirely on which joint moved.  At 0.02 rad it is some
-    71 mm at j1 against 16 mm at j6 on this robot, so one figure is either wasteful at the
-    wrist or blind at the shoulder.  It is blind at the shoulder, and that is the
+    that carries the tool depends entirely on which joint moved.  At 0.02 rad it is 31 to
+    42 mm on the arm joints against 14 to 21 mm at the wrist, at Path 1's start pose
+    (computed 2026-11-26 from the manifest's kinematics), so one figure is either wasteful
+    at the wrist or blind at the shoulder.  It is blind at the shoulder, and that is the
     ``move 0 -> 1`` rejection: our own check bisects wherever the tool travels more than
     ``--check-step-mm``, sees what the sampler stepped over, and refuses the route.
 
@@ -2374,15 +2388,17 @@ def _retune_opening(cell: Cell, runs: list[Run], opening: float | None, *,
     the gun is not one of them -- and until now nothing has asked which of the openings
     that fly it is the one worth flying it at.
 
-    So this asks, last, after every other pass has had the route.  The route is held and
-    the gun is walked through the same preference order the search walks -- the transit's
+    So this asks, at the end of the search, once the leg is reduced and split.  The route
+    is held and the gun is walked through the same preference order the search walks --
+    the transit's
     own two openings, then closed, widest, half open, then bisections, by way of
     ``_opening_lists``, so this is the same list the search would have been given.  Each
     candidate is then **validated along the whole leg** and priced through ``_path_cost``,
     the gun's own weight included.
 
     Validating the whole leg and not just its ends is the point of doing this here rather
-    than in the list: the tip is 200 mm of swing and part of the machine that has to fit,
+    than in the list: the tip is some 170 mm of swing and part of the machine that has to
+    fit,
     so an opening both endpoints are clear at can still put the electrode through a
     fixture halfway along.  Upstream that is a route the search would simply have failed to
     find; here there is a route in hand and the only question is whether it survives the
@@ -2394,10 +2410,10 @@ def _retune_opening(cell: Cell, runs: list[Run], opening: float | None, *,
     candidate that then fails the full validation is dropped and nothing is offered in its
     place, the expensive half of the test being the one being bounded.
 
-    The route is **not** re-refined at the winning opening.  Shortcut, simplify and polish
-    ran with the gun where the route was found, and running them again here would be a
-    fresh search rather than a reading of the one already done -- and would leave the leg
-    costing something other than what was ranked.
+    The route is **not** re-refined here.  Since refinement was deferred this runs on the
+    reduced leg before the shortcut and polish do: those run afterwards, once every segment
+    has been searched, at whichever opening this chose -- and the stand-off trials inside
+    that refinement may move the opening again.
 
     Both halves of the test read the leg under the profiles it will really be flown
     under, run by run, ``_path_cost`` being pinned to each run's own.  Deriving them from
@@ -2512,11 +2528,11 @@ def plan_freespace(cell: Cell, qa: np.ndarray, qb: np.ndarray, *,
     """Plan a transit, choosing a gun opening for it when the natural one will not do.
 
     Some destinations simply cannot be reached at the opening the robot arrives with: the
-    tip is 200 mm of swing, so an opening that clears a fixture on the way out fouls it on
-    the way back.  ``openings`` names the two the transit's own ends ask for, departure
+    tip is some 170 mm of swing, so an opening that clears a fixture on the way out fouls
+    it on the way back.  ``openings`` names the two the transit's own ends ask for, departure
     first, and ``main_openings`` and ``extra_openings`` say how many in all to find --
     ``_opening_lists`` finds them, screens them against this transit's own poses, and
-    splits them into the rotation phase one deals round and the reserve phase two walks.
+    splits them into the rotation phase one deals round and the reserve the detour walks.
 
     Returns one ``(runs, opening)`` leg per gun state.  A single leg is always preferred,
     and a two-leg answer is only produced when no single opening works: the gun then
@@ -3221,7 +3237,7 @@ class GunOpenings:
 
 
 # Bisection stops splitting a range narrower than this where no rounding is in force.  The
-# gun is a mechanism with backlash and 200 mm of swing, so openings a fraction of a
+# gun is a mechanism with backlash and some 170 mm of swing, so openings a fraction of a
 # millimetre apart are the same command; without a floor the halving never ends.
 OPENING_FLOOR_MM = 1.0
 
@@ -3234,9 +3250,9 @@ def _opening_stream(named: list[float] | None, widest: float, round_mm: float,
     which between them cover the useful shapes of the gun -- and after them bisections:
     the middle of the widest range nothing has been tried in yet, which is the choice that
     leaves the largest remaining hole as small as possible.  There is no geometry to
-    reason from here.  The tip is 200 mm of swing and which openings clear a fixture is not
-    a function of the number, so these are chosen to cover the range rather than to be
-    individually plausible.
+    reason from here.  The tip is some 170 mm of swing and which openings clear a fixture
+    is not a function of the number, so these are chosen to cover the range rather than to
+    be individually plausible.
 
     ``tried`` is the caller's own list and is read live, so an opening it rejects still
     shapes the gaps exactly as a kept one does -- nothing needs to be offered that value
@@ -3483,17 +3499,18 @@ def _finish_ranked(candidates: list[_Solution], *, attempts: int, finish,
     band at waypoint 4 of 8, and went to the detour with the 327.71 s route never
     densified.  914 s of a 1777 s segment, and nothing kept from any of it.
 
-    **A retry gets the full refinement budget**, which is the honest cost of this: up to
-    ``attempts`` times what one transit used to spend after its search.  What bounds it is
-    the segment clock, asked before each retry rather than during one -- a refinement
-    stopped halfway leaves nothing usable, exactly as a search does.  The first attempt is
-    untouched and takes the budget it always took, so a transit whose cheapest route
-    finishes costs what it did.
+    **What a retry costs depends on the budgets ``finish`` is handed.**  The planner
+    defers the shortcut and polish until every segment has been searched, so they reach
+    here as zero and an attempt is a densify, a reduction, the stop-band pass and the
+    verification.  A caller that does hand over budgets gets them in full on the first
+    attempt and clamped to the segment clock on a retry; the clock is asked before each
+    retry rather than during one, a finish stopped halfway leaving nothing usable.
 
-    The caller supplies ``finish`` because the two call sites finish differently: one has
-    the transit's own budgets and stand-off trials, the other is a detour leg deferring
-    all of that.  It is passed the candidate and whether this is the first attempt, the
-    latter being what lets a retry clamp its budgets to the clock while the first does not.
+    The caller supplies ``finish`` because the two call sites finish differently: one
+    passes the transit's own budgets and stand-off trials through, the other is a detour
+    leg that defers all of that by construction.  It is passed the candidate and whether
+    this is the first attempt, the latter being what lets a retry clamp its budgets to the
+    clock while the first does not.
 
     ``record`` is appended to only for the candidate that succeeds.  A raw route is paired
     with a returned leg by position at the top of this module, so an attempt that captured
@@ -4004,9 +4021,9 @@ def _plan_direct(cell: Cell, qa: np.ndarray, qb: np.ndarray, *, ompl: OmplBudget
         # --cartesian-gun-openings of them, whether or not a route is already in hand.
         # The segment clock is what bounds the product.
         #
-        # Still before phase two, which is unchanged in running only when nothing has been
-        # found at all: every route the tree finds is also a joint-space route, so it
-        # searches a strict *subset* of what phase two searches and cannot stand in for it.
+        # No stand-in for a joint-space search where nothing has been found: every route
+        # the tree finds is also a joint-space route, so it searches a strict *subset* of
+        # that space.  What follows a transit with no candidate is the detour -- below.
         # Still gated on the zone, because a route made of straight moves only earns its
         # cost where linear motion was wanted in the first place.
         found = _cartesian_solutions(cell, qa, qb, tree, check_step, openings.main, log,
@@ -4070,7 +4087,7 @@ def _cartesian_route(cell: Cell, qa: np.ndarray, qb: np.ndarray, budget: "Cartes
     """One Cartesian search at one gun opening, scored as phase one scores its own.
 
     The gun is not a detail of the check here but part of the shape being steered around:
-    a tip 200 mm open sweeps a corridor a tip closed never enters, and the tree's every
+    a tip 150 mm open sweeps a corridor a tip closed never enters, and the tree's every
     edge is a straight move of that tool.  So a search that failed says something about
     the opening it ran at and nothing about any other.
     """
@@ -4118,7 +4135,8 @@ def _wide_box(cell: Cell, clear_mm: float, log) -> tuple | None:
     """The panels and tooling, inflated ``clear_mm`` on every face, or ``None``.
 
     A sampling box for a search the endpoint box has already failed -- see
-    ``cartesian._sample``, which unions it with that box rather than replacing it.  What
+    ``cartesian._sample``, which samples the box enclosing both rather than replacing the
+    endpoint box.  What
     it buys is room for a detour nobody could have predicted the shape of: the endpoint
     box is drawn round the straight line between the two ends and is the right guess
     almost always, and where it is wrong it is wrong by excluding the only way round.
@@ -4325,11 +4343,11 @@ def _recut_outside_band(cell: Cell, route: list[np.ndarray], *, zone: LinearZone
     directly, and the tree cannot produce that move because the tool would not travel in a
     straight line while it was made.
 
-    So each stretch that reads far is handed back to the sampling planner, under the same
-    phase one and phase two the transit itself gets.  The two ends of the stretch become
-    waypoints of the finished route; every state between them is dropped, whatever profile
-    it would have flown under, because a linear move outside the band is precisely what
-    this is here to be rid of.
+    So each stretch that reads far is handed back to the sampling planner -- phase one,
+    and phase two where that finds nothing (``_Sampler.solve``).  The two ends of the
+    stretch become waypoints of the finished route; every state between them is dropped,
+    whatever profile it would have flown under, because a linear move outside the band is
+    precisely what this is here to be rid of.
 
     Two things it declines to search rather than search badly:
 
@@ -4497,9 +4515,10 @@ def _refine_runs(cell: Cell, runs: list[Run], *, zone: "LinearZone | None",
                  log=print) -> tuple[list[Run], float | None]:
     """Optimise an already-split route and split it again.
 
-    Used where a leg was planned without a refinement budget and is being refined
-    afterwards -- the two halves of a transit that changes the gun partway, each of which
-    has to be refined with its own opening in force.  The split is redone rather than
+    Used wherever a leg was planned without a refinement budget and is refined afterwards:
+    every leg, once every segment has been searched (``toolpath._refine_pending``), and
+    each gun-state group of a detour as ``_join_detour`` assembles it -- each refined with
+    its own opening in force.  The split is redone rather than
     preserved, since the passes move the waypoints and a move's profile follows its ends.
     """
     pts = _flatten(runs)
@@ -4681,10 +4700,11 @@ def _verify_runs(model: "MotionModel", runs: list[Run], where: str, log=None) ->
     did, did not make the joint runs sound -- it only meant nobody had looked at them, and
     a blocked move landing in one left no trace at all.
 
-    This is the check ``toolpath.validate`` makes at the end of the run, brought forward to
+    This is the check :func:`validate` makes in ``toolpath._assemble``, brought forward to
     where it can still be acted on.  Raised from ``_finish`` it is a ``PlanningError`` like
-    any other and the caller retries at the next gun opening or through a fallback pose;
-    raised at the end it ends the run.
+    any other, and the caller offers the next candidate, the next gun opening or a fallback
+    pose; raised from ``_refine_runs`` the refinement attempt is dropped and the searched
+    route stands; raised in ``_assemble`` it fails the segment.
     """
     for run in runs:
         linear = run.motion == LIN
@@ -4847,7 +4867,8 @@ def _reads_near(cell: Cell, q: np.ndarray, near_mm: float) -> bool:
     reading came off and this caller can no longer know it: each threshold gets a manager
     sized to itself, so ``near_mm`` is decided by a ``near_mm`` probe rather than by the
     widest one anything in the program asked for -- 81 ms a query against 180 at the
-    defaults, measured on Path 4's cell.  Nothing about the answer changed.
+    145 mm that widest probe then was, measured on Path 4's cell.  Nothing about the
+    answer changed.
     """
     return cell.clearance_within(q, near_mm)
 

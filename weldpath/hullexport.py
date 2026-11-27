@@ -10,8 +10,11 @@ there.
 
 This module reads the hulls back out of the loaded environment, so what it writes is the
 geometry Bullet is testing, not a reconstruction of it.  Vertices come out in world
-coordinates at the environment's current state and in the manifest's own units, which
-means the exported OBJs drop straight on top of the source meshes in a viewer.
+coordinates at the environment's current state and in the manifest's own units.  From
+``cell.build`` that is the state the environment was loaded in, collision checking having
+stopped moving it: every joint at zero, which in the URDF ``scene`` writes is the captured
+configuration -- so the moving links land on their source meshes as the statics do, and
+the exported OBJs drop straight on top of the source meshes in a viewer.
 """
 from __future__ import annotations
 
@@ -327,7 +330,7 @@ def _link_key(man, scene, transforms, name: str, unit: float) -> list:
     of it.
 
     The transforms are here because :func:`export` writes world coordinates at the current
-    state, so the same hulls at a different start pose are a different file.  Each collision
+    state, so the same hulls at a different state are a different file.  Each collision
     origin is here too: those place the pieces against each other inside the one file.
 
     The gap this leaves: a link with no entry in the decomposition cache, whose geometry

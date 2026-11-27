@@ -129,7 +129,7 @@ def build_parser() -> argparse.ArgumentParser:
                         "is spaced by --segment-length-rad, a joint-space figure, "
                         "so how far it carries the tool depends on which joint "
                         "moved -- measured at the start pose, 0.025 rad carries it "
-                        "39-52 mm on the arm joints against 14-26 mm at the "
+                        "39-52 mm on the arm joints against 18-26 mm at the "
                         "wrist -- "
                         "and a move that steps over a fixture on an arm joint is "
                         "then refused by this program's own finer check. A sweep "
@@ -195,9 +195,10 @@ def build_parser() -> argparse.ArgumentParser:
                         "densified, and a refusal there discarded the whole transit with "
                         "every other candidate unexamined. Bounded because where the only "
                         "way between the two ends takes joint 5 through zero every "
-                        "candidate is refused the same way and each attempt costs a whole "
-                        "refinement; the first attempt keeps the full budget and a retry "
-                        "takes only the time the segment clock has left. 1 is the old "
+                        "candidate is refused the same way. With the shortcut and polish "
+                        "deferred until every segment is searched, an attempt is a "
+                        "densify, a reduction and a verification, and the segment clock "
+                        "is asked before each retry. 1 is the old "
                         "behaviour (default: %(default)g)")
     #PHASE ONE: CHOOSE BETWEEN ROUTES
     p.add_argument("--phase-one-runs", type=int, default=20, metavar="N",
@@ -241,7 +242,7 @@ def build_parser() -> argparse.ArgumentParser:
                         "early are restarted from a new seed until this is spent, and a "
                         "search that spends it whole is why an opening with no route "
                         "usually costs exactly this. Per opening, not per transit: the "
-                        "tree steers by where the tool can go and a tip 200 mm open "
+                        "tree steers by where the tool can go and a tip 150 mm open "
                         "sweeps a corridor a closed one never enters, so a search that "
                         "failed is evidence about the opening it ran at and about no "
                         "other -- which is what the next opening is for, and how many of "
@@ -308,9 +309,10 @@ def build_parser() -> argparse.ArgumentParser:
                         "box stands, offered to the legs of a detour that back a locator "
                         "out of its pocket -- the legs the tree is the only solver for. "
                         "It is used only by a seed following a failure at the same gun "
-                        "opening, and it is unioned with the endpoint box rather than "
-                        "replacing it. The endpoint box is a hard wall on how far the tool "
-                        "may be put from the straight line between the two ends, which is "
+                        "opening, and what is sampled is the smallest box enclosing both "
+                        "it and the endpoint box, rather than it alone. The endpoint box "
+                        "is a hard wall on how far the tool may be put from the straight "
+                        "line between the two ends, which is "
                         "the right guess almost always and, where it is wrong, is wrong by "
                         "excluding the only way round; measured on one extraction leg it "
                         "is 2.03 m3 against 9.12 m3 for this one. 0 leaves the second box "
@@ -371,26 +373,25 @@ def build_parser() -> argparse.ArgumentParser:
                         "(default: %(default)s)")
     #HOW MANY SOLVE AND POLISH ATTEMPTS RUN AT ONCE
     p.add_argument("--workers", type=int, default=0, metavar="N",
-                   help="how many solve and polish attempts may run at once, on threads. "
+                   help="how many search and refinement attempts may run at once, on threads. "
                         "0 is one per core bar one, capped at 8. The attempts a phase "
                         "makes are independent by construction -- a tree search at one "
-                        "gun opening knows nothing of the one at another, and a polish "
-                        "from one seed nothing of the next -- and every phase that runs "
+                        "gun opening knows nothing of the one at another, and one "
+                        "segment's refinement nothing of another's -- and every phase "
+                        "that runs "
                         "them already kept the set and ranked it, so this changes what a "
                         "phase costs rather than what it finds. Threads and not "
                         "processes: the bindings release the interpreter lock inside the "
                         "collision and kinematics calls, which is where the time goes, so "
                         "the geometry stays shared and a worker costs its own broadphase "
                         "proxies and caches rather than a second copy of the cell. "
-                        "Reaches the Cartesian tree, the joint tree's phase one, and the "
-                        "polish; OMPL is left sequential because its runs move the "
-                        "environment every worker shares. The polish divides the route "
-                        "into stretches, polishes them at once and merges them -- which "
-                        "is exact, every move of the route belonging to one stretch -- "
-                        "over two rounds with the cuts moved half a stretch between them, "
-                        "so no waypoint stays pinned. A route too short to divide is "
-                        "polished from several seeds and the cheapest kept. 1 runs "
-                        "everything inline, exactly as before this existed "
+                        "Reaches the Cartesian tree (a thread per gun opening), the joint "
+                        "tree's phase one (a thread per run) and the refinement, which is "
+                        "deferred until every segment has been searched and then run a "
+                        "segment, or one --refine-attempts attempt, per thread. OMPL is "
+                        "left sequential because its runs move the environment every "
+                        "worker shares. 1 runs everything inline, exactly as before this "
+                        "existed "
                         "(default: %(default)s)")
     #JOINT TREE: HOW FAR ONE EXTEND REACHES
     p.add_argument("--joint-tree-extend-rad", type=float, default=0.5, metavar="RAD",
@@ -471,8 +472,9 @@ def build_parser() -> argparse.ArgumentParser:
                         "off (default: %(default)g)")
     #HOW MANY OPENINGS THE FINISHED ROUTE IS RE-PRICED AT
     p.add_argument("--retune-gun-openings", type=int, default=4, metavar="N",
-                   help="gun openings each finished leg is re-priced at, after every "
-                        "other pass, keeping the cheapest. Everything before this picks "
+                   help="gun openings each found leg is re-priced at once it has been "
+                        "reduced and before it is refined, keeping the cheapest. "
+                        "Everything before this picks "
                         "an opening in order to FIND a route -- the phases search at "
                         "several and the cheapest answer ships whichever one it came "
                         "from, and a clear straight move is simply taken at the first "
@@ -482,8 +484,9 @@ def build_parser() -> argparse.ArgumentParser:
                         "fly it is worth flying it at. Candidates come in the same "
                         "preference order the search uses and are validated along the "
                         "whole leg rather than at its ends, the tip being part of the "
-                        "machine that has to fit; the route itself is never re-planned or "
-                        "re-refined. Costs one validation and one scoring of an "
+                        "machine that has to fit; the route itself is never re-planned, "
+                        "and the deferred shortcut and polish then run at whichever "
+                        "opening this chose. Costs one validation and one scoring of an "
                         "already-reduced leg per opening. 0 leaves each leg at the "
                         "opening it was found at (default: %(default)g)")
     #FALLBACK POSES
@@ -604,11 +607,14 @@ def build_parser() -> argparse.ArgumentParser:
                         "in its range (default: %(default)s)")
     #HOW CLOSE TO ZERO JOINT 5 MAY STOP
     p.add_argument("--j5-stop-band-deg", type=float, default=15.0, metavar="DEG",
-                   help="smallest magnitude joint 5 may hold at a waypoint. Enforced "
-                        "after refinement, by removing an offending waypoint or moving its "
+                   help="smallest magnitude joint 5 may hold at a waypoint. Enforced on "
+                        "every finished route, during the search and again after "
+                        "refinement, by removing an offending waypoint or moving its "
                         "joint 5 just outside the band, whichever is quicker; a route "
-                        "where neither is collision free is refused like any other failed "
-                        "route. Locator poses prefer an IK solution outside the band and "
+                        "where neither is collision free and allowed by the motion-"
+                        "profile rules is refused like any other failed route, and a "
+                        "refinement refused this way leaves the searched route standing. "
+                        "Locator poses prefer an IK solution outside the band and "
                         "are warned about when none exists (default: %(default)g)")
     #endregion
     #region ###LINEAR MOTION NEAR THE PARTS###
@@ -812,8 +818,9 @@ def build_parser() -> argparse.ArgumentParser:
                         "sealed inside a casing the robot only ever touches from outside "
                         "-- a third of the components on the sample gun. Set it to the "
                         "radius of the smallest feature that must still be able to reach "
-                        "in. Unlike --min-shell-mm this removes real material, so a shell "
-                        "wrongly called sealed is a collision that will not be reported; "
+                        "in. Like --min-shell-mm and --max-shells it removes real "
+                        "material, so a shell wrongly called sealed is a collision that "
+                        "will not be reported; "
                         "read --enclosed-keep-mm and --export-enclosed before trusting it. "
                         "Applies to every category at once, which is rarely what is "
                         "wanted; prefer the per-category options (default: %(default)g, i.e. off)")
@@ -855,8 +862,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--export-enclosed", action="store_true",
                    help="write what the reachability screen discarded to "
                         "<study>/convex_cache/<link>.sealed.obj, so a probe can be looked "
-                        "at rather than believed. This is the one hull filter that can "
-                        "lose a real collision, so look once per new part")
+                        "at rather than believed. This filter judges reachability rather "
+                        "than size, and a wrong judgement loses a real collision, so look "
+                        "once per new part")
     #endregion
     #WELD PROXIMITY FOR SHELL SPLIT
     p.add_argument("--shell-split-weld-prox", type=float, default=60.0, metavar="MM", #consider moving up to 100/150
@@ -1169,8 +1177,10 @@ def build_parser() -> argparse.ArgumentParser:
                         "Three files per failure -- a page, its data, and the viewer "
                         "itself, shared -- and the page opens on a double click with no "
                         "server and nothing to install. Written whatever the segment "
-                        "failed on: where no tree was built, because the band was off or "
-                        "a locator never placed, what lands there is the cell, the "
+                        "failed on: where no tree was built -- a locator that never "
+                        "placed, the clock out before a search began, or OMPL in the "
+                        "sampling slot with no band in force -- what lands there is the "
+                        "cell, the "
                         "straight chord between the endpoints and the reason "
                         "(default: %(default)s)")
     p.add_argument("--treeview-searches", type=int, default=12, metavar="N",
@@ -1460,7 +1470,7 @@ def _run(args: argparse.Namespace, directory: str) -> int:
 
     threads = parallel.configure(args.workers)
     if threads > 1:
-        log(f"planning on {threads} threads: solve and polish attempts run at once, "
+        log(f"planning on {threads} threads: search and refinement attempts run at once, "
             f"and each holds its own collision managers and caches")
     else:
         log("planning:")
@@ -1478,9 +1488,9 @@ def _run(args: argparse.Namespace, directory: str) -> int:
                                   wide_box_mm=args.cartesian_wide_box_mm,
                                   tilt_deg=args.cartesian_tilt_deg,
                                   recut=args.cartesian_recut),
-        # ``None`` unless asked for, which is what ``_Sampler`` reads to decide whether to
-        # call OMPL at all -- so the flag being off leaves that path byte for byte as it
-        # was rather than routing through a branch that happens to pick OMPL.
+        # ``None`` when --joint-tree is false, which is what ``_Sampler`` reads to decide
+        # whether to call OMPL at all -- so the flag being off leaves that path byte for
+        # byte as it was rather than routing through a branch that happens to pick OMPL.
         joint=(JointBudget(extend_rad=args.joint_tree_extend_rad,
                            margin_rad=(args.joint_tree_margin_rad
                                        if args.joint_tree_margin_rad > 0.0 else None))

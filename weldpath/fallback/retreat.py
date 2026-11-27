@@ -16,8 +16,8 @@ from __future__ import annotations
 
 import numpy as np
 
-# The six signed axes of a frame, as (index, sign).  Written out rather than derived so
-# the order of preference on a tie is fixed and readable: +X, -X, +Y, -Y, +Z, -Z.
+# The six signed axes of a frame, as (index, sign), in a fixed order so that a tie always
+# goes the same way -- to the first of the tied axes, the order being +X, -X, +Y, -Y, +Z, -Z.
 SIGNED_AXES = tuple((i, s) for i in range(3) for s in (1.0, -1.0))
 
 

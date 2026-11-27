@@ -60,10 +60,11 @@ to the rule at all.
 tree.**  That rule is there because ``plan_linear`` is greedy and seeded, so asking it the
 same question twice can give a different chain or none; a route that re-derived
 differently downstream would be thrown out by a verifier right to throw it out.  A joint
-chord has nothing to re-derive -- ``a + t * (b - a)`` is the same points every time -- so
+chord has nothing to re-derive -- ``a + t * (b - a)`` is the same line every time -- so
 only the two ends need keeping.  It is also why the failure view can draw an edge this
-never stored and still be drawing the motion that was checked: see ``plan_joint``.  What is returned is nevertheless the **dense** station
-list rather than the waypoints, for a different reason: ``planning._split_runs`` may label
+never stored and still be drawing the motion that was checked: see ``plan_joint``.  What
+is returned is nevertheless the **dense** station list rather than the waypoints, for a
+different reason: ``planning._split_runs`` may label
 a near-panel move linear, and a linear move is flown along the tool's straight line rather
 than along the joint chord this validated.  At one check step apart the two curves
 coincide, so handing back the stations is what makes the route clear under the cell's own
@@ -328,9 +329,10 @@ def plan_joint(cell: Cell, qa: np.ndarray, qb: np.ndarray, *,
     The objection to this was that the failure view needs all three per node -- and it
     does, which is why :mod:`weldpath.treeview` derives them from ``q`` when it writes the
     file, on a segment that has already failed, rather than here on every run that has not.
-    Deriving an edge there is exact and not an approximation: the stations are
+    Deriving an edge there draws the chord that was validated: the stations are
     ``a + t * (b - a)`` at the same ``max_step``, which is the same arithmetic ``_steer``
-    did and therefore the same points, so the view draws the motion that was validated.
+    did and so the same points for any extend that stayed within its reach.  One that
+    overshot to clear the stop band is the same chord at a spacing that can differ.
     """
     budget = budget or JointBudget()
     rng = np.random.default_rng(budget.seed)
@@ -399,9 +401,13 @@ def _join(a: _Tree, ia: int, b: _Tree, ib: int, forward: bool,
     """The one state list the two trees describe, dense, in start-to-goal order.
 
     The waypoints are what the trees hold; the stations between them are re-derived here
-    rather than stored, a joint chord being the same points every time it is asked for --
-    see the module docstring.  ``a`` and ``b`` meet at the same configuration, so the far
-    tree's copy of it is dropped on the way in.
+    rather than stored, a joint chord being the same line every time it is asked for --
+    see the module docstring.  The re-derived stations are the ones ``_steer`` checked for
+    any extend that stayed within its reach; an extend that overshot to clear the stop band
+    can come back at a different spacing along the same chord, which :func:`_checked`
+    covers by re-running the check over the assembled route rather than trusting it.
+    ``a`` and ``b`` meet at the same configuration, so the far tree's copy of it is dropped
+    on the way in.
     """
     waypoints = a.route_from_root(ia) + b.route_from_root(ib)[::-1][1:]
     if not forward:

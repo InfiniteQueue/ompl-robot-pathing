@@ -40,11 +40,12 @@ import numpy as np
 from . import neutral, retreat
 
 # A backstop, not a working limit.  What normally ends a retreat walk is running out of
-# arm: the finder stops as soon as a step has no inverse-kinematics solution, which is the
-# robot itself saying the direction is exhausted and is a far better answer than any step
-# count guessed in advance.  This only catches the case where that never happens -- a
-# direction that stays reachable forever, which a redundant or unbounded joint can produce
-# -- so it is set high enough never to bind on a real arm.
+# arm: the finder calls a direction exhausted once ``finder.IK_GIVE_UP_MM`` of consecutive
+# steps have no inverse-kinematics solution -- one miss is not enough, a retreat axis
+# running close to tangent to the reach sphere -- which is the robot itself saying so and
+# a far better answer than any step count guessed in advance.  This only catches the case
+# where that never happens -- a direction that stays reachable forever, which a redundant
+# or unbounded joint can produce -- so it is set high enough never to bind on a real arm.
 MAX_STEPS = 2000
 
 

@@ -31,16 +31,19 @@ MESHES = ["gun_body", "gun_moving_tip",
           "static_CX430_4707_ST200_000_R_1", "static_Assy_ST200_RH_0"]
 CELLS = [15.0, 20.0, 25.0, 30.0, 40.0, 50.0, 60.0, 70.0]
 
-# main.py's defaults for everything the sweep is not varying.
+# What the sweep holds fixed.  The first two are main.py's defaults; the second two are
+# not -- main.py now defaults to --hull-fill 0.85 and --hull-cell-overlap 0.
 MIN_EXTENT = 10.0          # --min-shell-mm
 MAX_SHELLS = 1500          # --max-shells
 FILL = 0.75                # --hull-fill
 OVERLAP = 0.02             # --hull-cell-overlap
 SCALE = 1.0                # source units, so the output overlays the source
 
-# --enclosed-probe-mm and friends.  Off by default, as on the command line: the point of
-# running it here is to see what a probe would have thrown away *before* a run relies on
-# it, so the discarded shells are written out as their own file next to each sweep.
+# --enclosed-probe-mm and friends, off unless the third argument asks.  On the command line
+# the gun has a 40 mm probe by default (--gun-enclosed-mm) at a 12 mm voxel; these are the
+# sweep's own.  The point of running it here is to see what a probe would have thrown away
+# *before* a run relies on it, so the discarded shells are written out as their own file
+# next to each sweep.
 ENCLOSED_PROBE = 0.0
 ENCLOSED_VOXEL = 8.0       # --enclosed-voxel-mm
 ENCLOSED_KEEP = 250.0      # --enclosed-keep-mm

@@ -44,7 +44,10 @@ exists to avoid.  So the pose and the edge are derived *here*, from ``q``, by
 the validated one: the chord's stations at ``check_step`` are the same arithmetic
 ``jointtree._steer`` did, so they are the same points.  What the viewer is told is the
 ``kind`` per search, because the same drawn line means a straight tool move in one and a
-joint chord in the other.
+joint chord in the other.  One exception to "the same points": an extend that carried on
+past its reach to clear the stop band (``JointBudget.band_overshoot_rad``) is re-derived
+at the spacing its own length gives, which can differ from the one ``_steer`` walked --
+the same chord at the same check step, but not always the same stations.
 
 The pose budget is therefore shared.  ``max_poses`` is a **total** over every tree in the
 file, apportioned by node count in :func:`_share`, not a limit each tree gets to itself: a
@@ -69,8 +72,8 @@ FORMAT = "weldpath-treeview/2"
 SRC = "treeview.js"
 APP = "weldpath-treeview.js"
 
-# Rounding for what goes in the file.  Positions land in manifest units, so 1 decimal is a
-# tenth of a millimetre on this cell; rotations are unit quaternions, where 5 decimals is
+# Rounding for what goes in the file.  Positions land in manifest units, so 2 decimals is a
+# hundredth of a millimetre on this cell; rotations are unit quaternions, where 5 decimals is
 # far finer than anything the geometry is known to.  It is worth being deliberate about:
 # the baked poses are most of the file, and JSON spends a character per digit.
 _POS_DP = 2
@@ -146,7 +149,7 @@ def _geometry(cell, man, log) -> dict:
 
 
 def _bake(cell, man, q: np.ndarray, links: list[str]) -> dict:
-    """Where every moving link sits at ``q``, plus what the tool reads there.
+    """Where every moving link sits at ``q``.  The clearance there is read by the caller.
 
     One state load for the whole set rather than a forward-kinematics call per link:
     setting a state computes every link transform, so asking per link pays for that
@@ -231,10 +234,12 @@ def _edge_states(node, parent_q, step: float) -> list:
     the stations along it are ``a + (b - a) * k / n`` for ``n = ceil(max|b - a| / step)``,
     which is the arithmetic its ``_steer`` did.  At the same ``step`` that gives the same
     ``n`` and the same points -- including for an extend that was cut short, since the node
-    sits at a station and a prefix of a grid at this spacing is a grid at this spacing.  So
-    this is the edge that was checked and not a line drawn between its ends, which is the
-    whole difference worth seeing: the chord bows through tool space, and where it bows is
-    where the gun went.
+    sits at a station and a prefix of a grid at this spacing is a grid at this spacing.
+    Not for an extend that overshot its reach to clear the stop band: past its reach the
+    station count stops matching ``ceil(span / step)``, so the same chord is redrawn at a
+    slightly different spacing.  Either way this is the chord that was checked and not a
+    line drawn between its ends, which is the whole difference worth seeing: the chord
+    bows through tool space, and where it bows is where the gun went.
     """
     chain = getattr(node, "chain", None)
     if chain is not None and len(chain):
@@ -412,10 +417,11 @@ def write(cell, man, directory: str, *, segment: str, failure: str,
                 "nodes": int(len(search.start.nodes) + len(search.goal.nodes)),
             }
             # **The seed, which is the one field that says whether two searches here asked
-            # the same question.**  Each is deterministic in it -- ``plan_joint`` and
-            # ``plan_cartesian`` both build their generator from it and draw from nothing
-            # else -- so two rows reading one seed drew the same configurations in the same
-            # order and differ only in where the geometry stopped them.  The labels cannot
+            # the same question.**  Each is deterministic in it.  Two joint-tree rows
+            # reading one seed drew the same configurations in the same order and differ
+            # only in where the geometry stopped them; two Cartesian rows agree only up to
+            # the first extend whose continuing solve failed, ``cartesian._steer`` then
+            # drawing scattered IK seeds from the same generator.  The labels cannot
             # say that: a leg retried at eight gun openings is eight callers each counting
             # its own runs from one, so all eight label themselves "run 1".
             #
