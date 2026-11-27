@@ -19,7 +19,7 @@ writes `<directory>/waypoints.json`. Filenames are fixed.
 | `<dir>/waypoints-unrefined.json` | output, only with `--unrefined-output`: the same motion before shortcutting and reduction |
 | `<dir>/weldpath-log.txt` | output, unless `--write-log false`: everything the run printed, replaced each run |
 | `<dir>/weldpath-stages.txt` | output, unless `--write-log false`: each refined route's waypoints at every refinement stage |
-| `<dir>/<segment>.treeview.html`, `<segment>.treedata.js`, `weldpath-treeview.js` | output, only for a segment that failed and only with `--treeview` (on by default): the failure view |
+| `<dir>/<segment>.treeview.html`, `<segment>.treedata.js`, `weldpath-treeview.js` | output, with `--treeview` (on by default) for a segment that failed, or with `--treeview-all` for every segment: the search view |
 | `<dir>/convex_cache/` | generated: shells for the convex decomposition, reused between runs |
 | `<dir>/generated/` | generated: the URDF/SRDF and plugin configs actually loaded |
 | `<dir>/collision_geometry/` | generated, only with `--export-collision-geometry`: the convex geometry actually collided against, plus a `blocked_*.obj` per unplaceable locator |
@@ -1834,7 +1834,8 @@ A selection; `python main.py --help` lists every flag with its current default.
 | `--gun-opening-weight` | 1.5 | what a second counts as with the gun at full travel, against 1x shut; multiplies a route's whole penalised cost, so candidates found at different openings compete on it. 1 switches it off |
 | `--retune-gun-openings` | 4 | openings each found leg is re-priced at once it is reduced and before it is refined, validated along the whole leg and never re-planned. 0 leaves it at the opening it was found at |
 | `--treeview` | on | write a failed segment's search into the study directory as a page that can be opened and looked at |
-| `--treeview-searches` | 12 | how many of a segment's tree searches the view keeps, all of them filterable separately in the viewer. A memory limit; past it the smallest kept search makes way, except that the last search of a kind is never evicted, so the Cartesian tree and the joint tree are both always in the file. 0 keeps every one |
+| `--treeview-all` | off | write that page for every segment, successful ones included, keeping every tree search it made. Written when the segment's search ends, before shortcut and polish |
+| `--treeview-searches` | 12, or 0 with `--treeview-all` | how many of a segment's tree searches the view keeps, all of them filterable separately in the viewer. A memory limit; past it the smallest kept search makes way, except that the last search of a kind is never evicted, so the Cartesian tree and the joint tree are both always in the file. 0 keeps every one |
 | `--treeview-max-poses` | 1500 | how many nodes get the robot's pose baked in, those being most of the file's size. A total over every tree in the file, split between them by node count |
 | `--fallback-poses` | 2 | how many of a transit's two ends get a fallback pose of their own, the detour being `w1 -> f1 -> f2 -> w2`. 2 is every pose there is; 0 looks for none, so a transit with no direct route fails rather than detouring |
 | `--fallback-distance-mm` | 100 | room a fallback pose must leave around the robot and gun |

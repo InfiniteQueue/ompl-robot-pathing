@@ -1,7 +1,7 @@
-"""Write a failed segment's search trees out as something that can be looked at.
+"""Write a segment's search trees out as something that can be looked at.
 
-Called only when a segment has failed, from :meth:`weldpath.toolpath.ToolpathPlanner.run`,
-with whatever :mod:`weldpath.treetrace` kept.  Three files land in the study directory --
+Called from :meth:`weldpath.toolpath.ToolpathPlanner.run` when a segment has failed, and
+under ``--treeview-all`` when its search succeeded too, with whatever :mod:`weldpath.treetrace` kept.  Three files land in the study directory --
 the one the manifest was read from, which is the one directory this program is always
 given:
 
@@ -344,11 +344,13 @@ def write_app(directory: str, log=print) -> str | None:
     return dst
 
 
-def write(cell, man, directory: str, *, segment: str, failure: str,
+def write(cell, man, directory: str, *, segment: str, failure: str | None,
           qa, qb, check_step: float, kept=None, searches: int = 0, dropped: int = 0,
           opening=None, max_poses: int = 0, chord_samples: int = 24,
           log=print) -> str | None:
-    """Write one failed segment's viewer files.  Returns the HTML to open, or ``None``.
+    """Write one segment's viewer files.  Returns the HTML to open, or ``None``.
+
+    ``failure`` is why the segment failed, or ``None`` where its search succeeded.
 
     ``kept`` is every search :mod:`weldpath.treetrace` held, in the order it was offered;
     ``searches`` and ``dropped`` are how many were offered and how many the limit turned
@@ -372,6 +374,8 @@ def write(cell, man, directory: str, *, segment: str, failure: str,
             "format": FORMAT,
             "segment": segment,
             "failure": failure,
+            # Additive: a file without it is a failure view, as every older file is.
+            "planned": failure is None,
             "units": man.units,
             "searches": searches,
             "dropped": dropped,

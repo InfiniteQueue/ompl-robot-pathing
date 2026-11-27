@@ -290,7 +290,7 @@ class ToolpathPlanner:
                  opening_resolution_mm: float = 1.0,
                  export_dir: str | None = None,
                  treeview: bool = True, treeview_max_poses: int = 1500,
-                 treeview_searches: int = 12,
+                 treeview_searches: int = 12, treeview_all: bool = False,
                  stand_off: bool = True,
                  recut_hulls: bool = True, recut_attempts: int = 3,
                  recut_floor_mm: float = 2.0,
@@ -399,8 +399,10 @@ class ToolpathPlanner:
         # A segment that fails writes what its searches reached -- the Cartesian and joint
         # trees -- into the study directory, as something that can be opened and looked
         # at.  See treeview; the cap is on how many nodes get a baked robot pose, those
-        # being most of the file.
-        self.treeview = bool(treeview)
+        # being most of the file.  ``treeview_all`` writes the same for a segment whose
+        # search succeeded, and turns the view on by itself.
+        self.treeview_all = bool(treeview_all)
+        self.treeview = bool(treeview) or self.treeview_all
         self.treeview_max_poses = max(0, int(treeview_max_poses))
         self.treeview_searches = max(0, int(treeview_searches))
         self.keep_unrefined = keep_unrefined
@@ -1016,13 +1018,18 @@ class ToolpathPlanner:
                     pending[len(segments)] = self._plan_pair(
                         a, b, anchors, deadline, final=index == len(pairs) - 1)
                 spent = deadline.spent
+                if self.treeview_all:
+                    # Now, while the trees are still held: ``finally`` lets them go, and
+                    # keeping every segment's until the refinement had run would hold a
+                    # whole study's searches at once.
+                    self._write_view(a, b, anchors, None)
             except PlanningError as exc:
                 # Read before the diagnostic view is written, that being a file write and
                 # not search: a figure including it would read as the budget overrun.
                 spent = deadline.spent
                 seg.error = str(exc)
                 self.log(f"    ! {exc}")
-                self._write_failure_view(a, b, anchors, str(exc))
+                self._write_view(a, b, anchors, str(exc))
             finally:
                 treetrace.stop()
                 self.log(f"    segment {a.name} -> {b.name} planned in {_took(spent)}")
@@ -1342,10 +1349,13 @@ class ToolpathPlanner:
         self._adopt(self.cell.rebuild(swap))
         return True
 
-    def _write_failure_view(self, a: Locator, b: Locator, anchors, failure: str) -> None:
-        """Write the failed segment's search out as something that can be looked at.
+    def _write_view(self, a: Locator, b: Locator, anchors,
+                    failure: str | None) -> None:
+        """Write a segment's search out as something that can be looked at.
 
-        Written whatever the segment failed on, which is why the endpoints are allowed to
+        ``failure`` is why the segment failed, or ``None`` for one whose search succeeded,
+        which is only written under ``--treeview-all``.  A failed segment is written
+        whatever the segment failed on, which is why the endpoints are allowed to
         be missing: a segment can fail because a locator never placed, and then there is no
         transit and no tree, only the cell and the reason.  ``treeview`` writes what exists.
 

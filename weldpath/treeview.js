@@ -1,7 +1,7 @@
-/* weldpath failure viewer.
+/* weldpath search viewer.
  *
- * Reads window.WELDPATH_TREE, written beside it by weldpath.treeview, and draws the
- * searches that failed: the cell as the planner collided against it, the two trees of each
+ * Reads window.WELDPATH_TREE, written beside it by weldpath.treeview, and draws one
+ * segment's searches, whether it failed or (under --treeview-all) planned: the cell as the planner collided against it, the two trees of each
  * pair that grew towards each other, and the gun and arm wherever a node is clicked.
  *
  * A search is a cartesian tree or a joint tree -- solves[].kind, absent in files written
@@ -84,9 +84,10 @@ canvas.dragging { cursor: grabbing; }
 #panel h1 { font-size: 14px; margin: 0 0 2px; letter-spacing: .01em; }
 #panel h2 { font-size: 11px; text-transform: uppercase; letter-spacing: .08em;
   color: #8b929b; margin: 16px 0 6px; font-weight: 600; }
-.fail { color: #ffb4a8; background: #2e1d1b; border: 1px solid #5d2f29;
+.fail, .planned { color: #ffb4a8; background: #2e1d1b; border: 1px solid #5d2f29;
   border-radius: 5px; padding: 7px 9px; margin: 8px 0 0; font-size: 12px;
   white-space: pre-wrap; word-break: break-word; }
+.planned { color: #b5e3b0; background: #1a271b; border-color: #2f5231; }
 label.row { display: flex; align-items: center; gap: 7px; padding: 2px 0;
   cursor: pointer; user-select: none; }
 label.row input { accent-color: #6aa9ff; margin: 0; }
@@ -136,7 +137,7 @@ function el(tag, attrs, kids) {
 function fail(message) {
   document.head.appendChild(el('style', { text: STYLE }));
   document.body.appendChild(el('div', { id: 'panel' }, [
-    el('h1', { text: 'weldpath failure viewer' }),
+    el('h1', { text: 'weldpath search viewer' }),
     el('p', { class: 'fail', text: message }),
   ]));
 }
@@ -528,7 +529,12 @@ function showMeasure() {
 function buildPanel() {
   panel.innerHTML = '';
   panel.appendChild(el('h1', { text: DATA.segment }));
-  panel.appendChild(el('div', { class: 'fail', text: DATA.failure || 'no reason recorded' }));
+  /* Worded for what is known when the file is written: the refinement runs afterwards,
+   * so this cannot say how the segment ended up. */
+  panel.appendChild(DATA.planned
+    ? el('div', { class: 'planned', text:
+        'The search found a route. Written before the shortcut and polish ran.' })
+    : el('div', { class: 'fail', text: DATA.failure || 'no reason recorded' }));
 
   panel.appendChild(el('h2', { text: 'show' }));
   panel.appendChild(checkbox('cell geometry', 'statics', C.statik));
@@ -608,9 +614,12 @@ function buildPanel() {
   }
   if (!sets.some(s => s.key !== 'chord'))
     panel.appendChild(el('p', { class: 'none', text:
-      'No search tree was built for this segment — the band was off, the segment ' +
-      'failed before a tree had a turn, or it failed at a locator rather than a ' +
-      'transit. The straight chord is shown instead.' }));
+      (DATA.planned
+        ? 'No search tree was built for this segment — a straight move was taken, ' +
+          'or the route came from a search that keeps no tree (OMPL).'
+        : 'No search tree was built for this segment — the band was off, the segment ' +
+          'failed before a tree had a turn, or it failed at a locator rather than a ' +
+          'transit.') + ' The straight chord is shown instead.' }));
   /* Said once here rather than per search: the two kinds draw the same way and mean
    * different things, and a reader comparing a bowed tree against a straight one needs to
    * know that is the edge and not the search doing better. */

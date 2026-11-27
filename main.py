@@ -1183,8 +1183,19 @@ def build_parser() -> argparse.ArgumentParser:
                         "cell, the "
                         "straight chord between the endpoints and the reason "
                         "(default: %(default)s)")
-    p.add_argument("--treeview-searches", type=int, default=12, metavar="N",
-                   help="how many of a segment's tree searches the failure view keeps. "
+    p.add_argument("--treeview-all", type=boolean, nargs="?", const=True, default=False,
+                   metavar="BOOL",
+                   help="write the --treeview files for every segment, including one whose "
+                        "search succeeded, rather than only for a segment that failed. "
+                        "Every tree search the segment made is kept unless "
+                        "--treeview-searches says otherwise, so the files can be large and "
+                        "the trees take memory while the segment is planned. The view of "
+                        "a segment that succeeded is written when its search ends, before "
+                        "the shortcut and polish, which run later and are not in it. "
+                        "Turns the view on even under --treeview false "
+                        "(default: %(default)s)")
+    p.add_argument("--treeview-searches", type=int, default=None, metavar="N",
+                   help="how many of a segment's tree searches the view keeps. "
                         "A segment runs a tree many times -- successive "
                         "seeds, one per gun opening, again in phase two, again per half "
                         "of a detour -- and they fail in different places, so which "
@@ -1199,7 +1210,8 @@ def build_parser() -> argparse.ArgumentParser:
                         "tree and, under --joint-tree, the joint tree, both go in the one "
                         "file, and the limit may not evict the last pair of either, so a "
                         "search that ran is never missing from the view. "
-                        "0 keeps every search offered (default: %(default)g)")
+                        "0 keeps every search offered (default: 12, or 0 under "
+                        "--treeview-all)")
     p.add_argument("--treeview-max-poses", type=int, default=1500, metavar="N",
                    help="how many of a tree's nodes get the robot's pose baked into the "
                         "failure view. A pose is every moving link's position and "
@@ -1354,6 +1366,10 @@ def _run(args: argparse.Namespace, directory: str) -> int:
     if args.treeview_max_poses < 0:
         print("error: --treeview-max-poses cannot be negative", file=sys.stderr)
         return 2
+    if args.treeview_searches is None:
+        # Unset: asking for all of a segment's searches means all of them, where the
+        # failure view alone keeps the biggest dozen to bound what every segment holds.
+        args.treeview_searches = 0 if args.treeview_all else 12
     if args.treeview_searches < 0:
         print("error: --treeview-searches cannot be negative", file=sys.stderr)
         return 2
@@ -1511,6 +1527,7 @@ def _run(args: argparse.Namespace, directory: str) -> int:
         refine_attempts=args.refine_attempts,
         treeview=args.treeview, treeview_max_poses=args.treeview_max_poses,
         treeview_searches=args.treeview_searches,
+        treeview_all=args.treeview_all,
         relocate=Relocation(min_attempts=args.polish_min_attempts,
                             min_mm=args.relocate_min_mm, max_mm=args.relocate_max_mm,
                             exponent=args.relocate_exponent),
