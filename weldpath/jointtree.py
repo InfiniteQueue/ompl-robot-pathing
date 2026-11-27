@@ -126,6 +126,49 @@ class JointBudget:
     the max-norm argument in the module docstring assumes; anything else makes ``nearest``
     rank by something other than what an edge costs, so it is an override rather than a
     tuning knob.
+
+    ``j2_bias`` stretches joint 2's share of every extend towards a random sample: the
+    sample is drawn and its nearest node chosen exactly as without it, and then joint 2's
+    component of the direction from that node is multiplied by this before the extend
+    sets off, clipped to the sampling box.  The max-norm extend divides one reach between
+    the joints in proportion to their deltas, so this reapportions an extend rather than
+    lengthening it: wherever joint 2 was not already the largest delta it moves this many
+    times as far and the others no further; where it becomes the largest it takes the full
+    reach and the others give way.  Weights would not do this -- they change which joint
+    is the largest only when joint 2 is close to being it already, and they change
+    ``nearest`` as well.  Samples aimed at the far tree's root and every connect are left
+    alone, since each has to arrive somewhere exact.  1 is the unbiased search.
+
+    It was added to spread a tree whose nodes sit at a near-constant distance from the
+    robot.  What a stub cell with no obstacles shows, at Path 1's start pose (2026-11-27,
+    300 samples, 8 seeds): at 2 joint 2 moves 1.46 times as far per extend, not 2 --
+    joint 2's range is 136 degrees and half the stretched targets are clipped to it --
+    and the spread of the tool's distance from the base does not change (interquartile
+    536 mm unbiased, 523 at 2).  Joint 2 over its whole range moves the tool only 1587 to
+    1864 mm from the base at that pose; joint 3 moves it 1157 to 3048 and joint 5 about
+    1300.  And the middle of joint 3's range is the arm near full stretch, which is where
+    uniform samples pull the tree.  A stretch changes how fast the tree moves towards its
+    samples, not where they are, so it does not move that shell.
+
+    ``min_step_rad`` is for a tree rooted somewhere tight.  An extend is checked in
+    stations one ``max_step`` apart and keeps the stations that cleared, but a station is
+    the smallest move the tree can make, and when the very first one collides there is
+    nothing to keep.  Measured on a pocketed goal (2026-11-27, 73052-11-R_2t to
+    73052-06-R_2t in Path 1), one station moved the tool 10 to 118 mm against 4.5 mm of
+    clearance at the root, and the goal trees of ten joint searches ended with 3 to 13
+    nodes, nearly all of them one or two stations from their parent.  So a first station
+    that collides is retried along the same chord at half the step, then a quarter, and so
+    on until the step is at most this, and the first that clears becomes the node.  Only
+    that one station is taken -- the extend does not walk on at the short step, so a
+    retry costs a handful of contact tests whether it clears or not and an open-air extend
+    costs nothing extra.  0 is off.
+
+    The default is three halvings of the default ``--check-step-deg``, 3/8 degree.  "Until
+    at most" rather than "while at least" is what makes that three: a station is usually a
+    little under the check step -- a 0.5 rad extend is ten stations of 2.865 degrees -- so
+    its third halving lands just under 3/8 and the stricter rule would never try it.  Any
+    station between half a check step and a whole one gets exactly three; a shorter one,
+    from an extend that was already short, gets fewer.
     """
     seconds: float = 20.0           # wall clock before one gun opening is abandoned
     process_seconds: float = 20.0   # wall clock on better routes, once one is found
@@ -136,6 +179,8 @@ class JointBudget:
     goal_bias: float = 0.10         # share of samples aimed at the far tree's root
     margin_rad: float | None = None  # confine sampling to the endpoints' box, inflated
     weights: tuple | None = None    # per-joint scaling before the metric; None is unit
+    j2_bias: float = 2.0            # joint 2's share of an extend, stretched; 1 is none
+    min_step_rad: float = float(np.radians(3.0) / 8)  # retried first stations halve to this
     seed: int = 0
 
     @property
@@ -208,7 +253,8 @@ def _span(a: np.ndarray, b: np.ndarray, w: np.ndarray | None) -> float:
 # ---------------------------------------------------------------------------
 def _steer(cell: Cell, max_step: float, budget: JointBudget, w: np.ndarray | None,
            q_from: np.ndarray, q_to: np.ndarray,
-           reach_rad: float, exact: bool = False) -> list[np.ndarray] | None:
+           reach_rad: float, exact: bool = False,
+           tally: dict | None = None) -> list[np.ndarray] | None:
     """Drive the joint vector along the chord towards ``q_to``, as far as it will go.
 
     Returns the stations it reached, ``q_from`` pinned first, or ``None`` when it could not
@@ -266,6 +312,21 @@ def _steer(cell: Cell, max_step: float, budget: JointBudget, w: np.ndarray | Non
         chain.append(q)
         current = q
 
+    # Nothing cleared, so the first station was too long a move for where the tree stands:
+    # try shorter ones along the same chord -- ``budget.min_step_rad``.  ``tally`` counts
+    # the ones taken, for the search's log line.
+    if len(chain) == 1 and budget.min_step_rad > 0.0:
+        frac, size = dt, raw / n
+        while size > budget.min_step_rad + 1e-12:
+            frac, size = frac / 2.0, size / 2.0
+            q = q_from + d * frac
+            if cell.within_limits(q) and not cell.segment_collides(q_from, q,
+                                                                   max_step=max_step):
+                chain.append(q)
+                if tally is not None:
+                    tally["short"] = tally.get("short", 0) + 1
+                break
+
     # The node this extend offers is ``chain[-1]`` and a node is a stop, so trailing
     # stations inside the band are dropped and the extend ends at the last one outside it.
     # An extend left with nothing outside returns None, which reads to the caller as any
@@ -297,11 +358,37 @@ def _sample(rng: np.random.Generator, cell: Cell, qa: np.ndarray, qb: np.ndarray
     somewhere between its two endpoints, and a detour that leaves that region by more than
     this is not a detour.
     """
+    return rng.uniform(*_box(cell, qa, qb, budget))
+
+
+def _box(cell: Cell, qa: np.ndarray, qb: np.ndarray,
+         budget: JointBudget) -> tuple[np.ndarray, np.ndarray]:
+    """The region samples are drawn from: the limits, or the margin box inside them."""
     lo, hi = cell.lower, cell.upper
     if budget.margin_rad is not None:
         lo = np.maximum(lo, np.minimum(qa, qb) - budget.margin_rad)
         hi = np.minimum(hi, np.maximum(qa, qb) + budget.margin_rad)
-    return rng.uniform(lo, hi)
+    return lo, hi
+
+
+# Joint 2 in the cell's joint order, counted from 0 as ``cell.STOP_BAND_JOINT`` is.
+BIAS_JOINT = 1
+
+
+def _stretch(q_near: np.ndarray, target: np.ndarray, lo: np.ndarray, hi: np.ndarray,
+             bias: float) -> np.ndarray:
+    """``target`` moved so that joint 2's delta from ``q_near`` is ``bias`` times as large.
+
+    The other joints keep their deltas exactly, so the extend still heads where the sample
+    pointed in every joint but this one.  Clipped to the sampling box, which can only
+    shorten joint 2's share again and never puts the arm somewhere the box forbids.
+    """
+    if bias == 1.0 or len(target) <= BIAS_JOINT:
+        return target
+    out = np.array(target, dtype=float)
+    j = BIAS_JOINT
+    out[j] = np.clip(q_near[j] + bias * (target[j] - q_near[j]), lo[j], hi[j])
+    return out
 
 
 def plan_joint(cell: Cell, qa: np.ndarray, qb: np.ndarray, *,
@@ -348,16 +435,25 @@ def plan_joint(cell: Cell, qa: np.ndarray, qb: np.ndarray, *,
     goal = _Tree(qb, w)
     a, b = start, goal
     forward = True                          # whether `a` is still the start tree
+    # Shortened first stations taken, per tree, under ``budget.min_step_rad``.
+    tallies = {True: {}, False: {}}
 
     iters = 0
     while iters < budget.max_iters and time.perf_counter() < deadline:
         iters += 1
-        target = (b.nodes[0].q if rng.uniform() < budget.goal_bias
-                  else _sample(rng, cell, qa, qb, budget))
+        aimed = rng.uniform() < budget.goal_bias
+        target = b.nodes[0].q if aimed else _sample(rng, cell, qa, qb, budget)
 
         i = a.nearest(target)
+        if not aimed:
+            # The nearest node is chosen for the sample as drawn; only the direction the
+            # extend sets off in is changed.  No draw depends on it, so a seed still
+            # replays the same sample sequence -- what each iteration aimed at is the
+            # sample with joint 2 stretched from its nearest node.
+            target = _stretch(a.nodes[i].q, target, *_box(cell, qa, qb, budget),
+                              budget.j2_bias)
         chain = _steer(cell, max_step, budget, w, a.nodes[i].q, target,
-                       budget.extend_rad)
+                       budget.extend_rad, tally=tallies[forward])
         if chain is None:
             a, b, forward = b, a, not forward
             continue
@@ -374,7 +470,7 @@ def plan_joint(cell: Cell, qa: np.ndarray, qb: np.ndarray, *,
         while time.perf_counter() < deadline:
             far = b.nodes[j].q
             step = _steer(cell, max_step, budget, w, cursor, far, budget.extend_rad,
-                          exact=True)
+                          exact=True, tally=tallies[forward])
             if step is None:
                 break
             cursor_index = a.add(step[-1], cursor_index)
@@ -386,7 +482,8 @@ def plan_joint(cell: Cell, qa: np.ndarray, qb: np.ndarray, *,
                             opening=cell.opening_mm())
             if log:
                 log(f"      joint tree: joined after {iters} samples, "
-                    f"{len(start.nodes) + len(goal.nodes)} nodes, {len(route)} states")
+                    f"{len(start.nodes) + len(goal.nodes)} nodes, {len(route)} states"
+                    f"{_short_note(budget, tallies)}")
             return _checked(cell, route, max_step, qa, qb)
 
         a, b, forward = b, a, not forward
@@ -395,7 +492,15 @@ def plan_joint(cell: Cell, qa: np.ndarray, qb: np.ndarray, *,
                     opening=cell.opening_mm())
     raise PlanningError(
         f"joint tree: no route after {iters} samples and {budget.seconds:g}s "
-        f"({len(start.nodes)} and {len(goal.nodes)} nodes)")
+        f"({len(start.nodes)} and {len(goal.nodes)} nodes{_short_note(budget, tallies)})")
+
+
+def _short_note(budget: JointBudget, tallies: dict) -> str:
+    """How many nodes each tree owes to a shortened first station, or nothing when off."""
+    if budget.min_step_rad <= 0.0:
+        return ""
+    return (f"; {tallies[True].get('short', 0)} and {tallies[False].get('short', 0)} "
+            f"from shortened first stations")
 
 
 def _join(a: _Tree, ia: int, b: _Tree, ib: int, forward: bool,

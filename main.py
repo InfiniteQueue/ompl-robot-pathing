@@ -324,6 +324,20 @@ def build_parser() -> argparse.ArgumentParser:
                         "to the panel at a weld is square to it most of the way in, and "
                         "sampling orientations freely would spend nearly the whole budget "
                         "on ones no route uses (default: %(default)g)")
+    #CARTESIAN TREE: SHORTEN THE FIRST STATION OF AN EXTEND THAT CANNOT TAKE ONE
+    p.add_argument("--cartesian-min-step-mm", type=float, default=0.875, metavar="MM",
+                   help="when the first station of a Cartesian tree extend fails -- no "
+                        "inverse kinematics, a branch flip or a collision -- retry the "
+                        "same tool line at half that station, then a quarter, travel and "
+                        "turn together, until its travel is at most this (and its turn "
+                        "the same fraction of --check-step-deg), and keep the first that "
+                        "passes as the node. A station is up to --check-step-mm of "
+                        "travel, the smallest move the tree can make, so in a tight "
+                        "pocket an extend can fail having kept nothing. Only the one "
+                        "short station is taken. The default is three halvings of the "
+                        "default --check-step-mm. Has no effect under --check-step-mm 0. "
+                        "The log line says how many nodes each tree owes to it. 0 is off "
+                        "(default: %(default)g)")
     #GIVE THE OUT-OF-BAND PART OF A CARTESIAN ROUTE BACK TO OMPL
     p.add_argument("--cartesian-recut", type=boolean, nargs="?", const=True, default=True,
                    metavar="BOOL",
@@ -414,6 +428,31 @@ def build_parser() -> argparse.ArgumentParser:
                         "search where the handicap is smallest. Like "
                         "--cartesian-margin-mm it is a hard wall on where the arm may be "
                         "put, not a preference (default: %(default)g)")
+    #JOINT TREE: HOW MUCH EXTRA JOINT 2 MOTION EACH EXTEND CARRIES
+    p.add_argument("--joint-tree-j2-bias", type=float, default=2.0, metavar="X",
+                   help="multiply joint 2's share of every joint tree extend towards a "
+                        "random sample by this. The sample and its nearest node are "
+                        "unchanged and the extend is no longer -- the other joints keep "
+                        "their deltas -- so it reapportions an extend rather than "
+                        "lengthening it. Samples aimed at the far tree and every connect "
+                        "are left alone. Joint 2's range is narrow, so 2 gives about 1.5x "
+                        "its motion, not 2x; and in open space at Path 1's start pose it "
+                        "did not widen how far from the robot the tree's nodes sit, which "
+                        "joint 3 sets far more than joint 2. 1 is the unbiased search "
+                        "(default: %(default)g)")
+    #JOINT TREE: SHORTEN THE FIRST STATION OF AN EXTEND THAT CANNOT TAKE ONE
+    p.add_argument("--joint-tree-min-step-deg", type=float, default=0.375, metavar="DEG",
+                   help="when the first --check-step-deg station of a joint tree extend "
+                        "collides, retry the same chord at half that step, then a "
+                        "quarter, until the step is at most this, and keep the first "
+                        "that clears as the node. A station is the smallest move the tree "
+                        "can make, and near a tight goal one can carry the tool tens of "
+                        "millimetres, so an extend that fails there keeps nothing and the "
+                        "tree rooted in the pocket barely grows. Only the one short "
+                        "station is taken, so an open-air extend costs nothing extra. The "
+                        "default is three halvings of the default --check-step-deg. The "
+                        "log line says how many nodes each tree owes to it. 0 is off "
+                        "(default: %(default)g)")
     #HOW MANY GUN OPENINGS A TRANSIT IS PLANNED OVER
     p.add_argument("--min-gun-openings", type=int, default=5, metavar="N",
                    help="gun openings a transit is planned over in phase one. The runs of "
@@ -1503,13 +1542,17 @@ def _run(args: argparse.Namespace, directory: str) -> int:
                                   margin_mm=args.cartesian_margin_mm,
                                   wide_box_mm=args.cartesian_wide_box_mm,
                                   tilt_deg=args.cartesian_tilt_deg,
+                                  min_step_mm=max(args.cartesian_min_step_mm, 0.0),
                                   recut=args.cartesian_recut),
         # ``None`` when --joint-tree is false, which is what ``_Sampler`` reads to decide
         # whether to call OMPL at all -- so the flag being off leaves that path byte for
         # byte as it was rather than routing through a branch that happens to pick OMPL.
         joint=(JointBudget(extend_rad=args.joint_tree_extend_rad,
                            margin_rad=(args.joint_tree_margin_rad
-                                       if args.joint_tree_margin_rad > 0.0 else None))
+                                       if args.joint_tree_margin_rad > 0.0 else None),
+                           j2_bias=args.joint_tree_j2_bias,
+                           min_step_rad=math.radians(max(args.joint_tree_min_step_deg,
+                                                         0.0)))
                if args.joint_tree else None),
         fallback_runs=args.fallback_runs,
         segment_seconds=args.segment_minutes * 60.0,

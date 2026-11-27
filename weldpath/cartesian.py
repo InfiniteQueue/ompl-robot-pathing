@@ -87,6 +87,21 @@ class CartesianBudget:
     the part of it that runs nowhere near a panel, where a straight-line route was never
     what anyone wanted.  With this on, ``planning._recut_outside_band`` cuts the route
     where it leaves the band and gives what is outside back to the sampling planner.
+
+    ``min_step_mm`` is the counterpart of ``jointtree.JointBudget.min_step_rad``.  An
+    extend keeps the stations that cleared, but when the very first one fails -- no
+    inverse kinematics, a branch flip, or a collision -- there is nothing to keep, and a
+    station is up to ``--check-step-mm`` of travel or one check step of turn, which can be
+    more than a pocket has room for.  So that first station is retried along the same line
+    at half its size, then a quarter, travel and turn together, until its travel is at most
+    this and its turn at most the same fraction of the check step; the first that passes
+    every test a station has to pass becomes the node, and the extend ends there.  Off at
+    0, and off whatever it says under ``--check-step-mm 0``, where there is no station size
+    for it to be a fraction of.
+
+    The default is three halvings of the default ``--check-step-mm``, 7/8 mm, and so 3/8
+    degree of turn.  As in the joint tree, any station whose binding measure is between
+    half its cap and the whole of it gets exactly three.
     """
     seconds: float = 20.0           # wall clock before one gun opening is abandoned
     process_seconds: float = 20.0   # wall clock on better routes, once one is found
@@ -105,6 +120,7 @@ class CartesianBudget:
     seed: int = 0
     box: tuple | None = None        # a wider box to sample in as well; see ``_sample``
     wide_box_mm: float = 300.0      # how far clear of the fixture that wider box stands
+    min_step_mm: float = 7.0 / 8    # retried first stations halve to this; 0 never retries
 
     @property
     def enabled(self) -> bool:
@@ -199,7 +215,7 @@ class _Tree:
 # ---------------------------------------------------------------------------
 def _steer(cell: Cell, step_mm: float, max_step: float, budget: CartesianBudget,
            q_from: np.ndarray, pose_from: np.ndarray, pose_to: np.ndarray, *,
-           reach_mm: float, rng: np.random.Generator
+           reach_mm: float, rng: np.random.Generator, tally: dict | None = None
            ) -> tuple[list[np.ndarray], np.ndarray] | None:
     """Drive the tool along the straight line towards ``pose_to``, as far as it will go.
 
@@ -231,23 +247,52 @@ def _steer(cell: Cell, step_mm: float, max_step: float, budget: CartesianBudget,
 
     n = line_stations(pa, interpolate_pose(pa, pb, t), step_mm, max_step)
 
+    def station(pose, current):
+        """The state for ``pose`` reached from ``current`` by one straight move, or None."""
+        q = cell.solve_pose(pose, [current], branch_seeds=0)
+        if q is None and budget.branch_seeds:
+            q = cell.solve_pose(pose, [current], branch_seeds=budget.branch_seeds, rng=rng)
+        if q is None:
+            return None                     # no collision-free inverse kinematics here
+        if float(np.max(np.abs(q - current))) > budget.jump_rad:
+            return None                     # a branch flip; not executable inside one move
+        if cell.segment_collides(current, q, max_step=max_step):
+            return None                     # clear at both stations, blocked between them
+        return q
+
     chain = [np.asarray(q_from, dtype=float)]
     current = chain[0]
     reached = pa
     for k in range(1, n + 1):
         pose = interpolate_pose(pa, pb, t * k / n)
-        q = cell.solve_pose(pose, [current], branch_seeds=0)
-        if q is None and budget.branch_seeds:
-            q = cell.solve_pose(pose, [current], branch_seeds=budget.branch_seeds, rng=rng)
+        q = station(pose, current)
         if q is None:
-            break                           # no collision-free inverse kinematics here
-        if float(np.max(np.abs(q - current))) > budget.jump_rad:
-            break                           # a branch flip; not executable inside one move
-        if cell.segment_collides(current, q, max_step=max_step):
-            break                           # clear at both stations, blocked between them
+            break
         chain.append(q)
         current = q
         reached = pose
+
+    # Nothing cleared, so the first station was too long a move for where the tree stands:
+    # try shorter ones along the same line -- ``budget.min_step_mm``.  Its turn is held to
+    # the same fraction of the check step as its travel is of ``step_mm``.  ``tally``
+    # counts the ones taken, for the search's log line.
+    if len(chain) < 2 and budget.min_step_mm > 0.0 and np.isfinite(step_mm):
+        turn_floor = budget.min_step_mm * max_step / step_mm
+        frac = t / n
+        travel, angle = dist * frac, turn * frac
+        for _ in range(32):
+            if travel <= budget.min_step_mm + 1e-9 and not (turn_floor > 0.0
+                                                            and angle > turn_floor + 1e-12):
+                break
+            frac, travel, angle = frac / 2.0, travel / 2.0, angle / 2.0
+            pose = interpolate_pose(pa, pb, frac)
+            q = station(pose, chain[0])
+            if q is not None:
+                chain.append(q)
+                reached = pose
+                if tally is not None:
+                    tally["short"] = tally.get("short", 0) + 1
+                break
 
     if len(chain) < 2:
         return None
@@ -332,6 +377,8 @@ def plan_cartesian(cell: Cell, qa: np.ndarray, qb: np.ndarray, *,
     goal = _Tree(qb, pb, budget.orient_weight_mm_per_rad)
     a, b = start, goal
     forward = True                          # whether `a` is still the start tree
+    # Shortened first stations taken, per tree, under ``budget.min_step_mm``.
+    tallies = {True: {}, False: {}}
 
     iters = 0
     met = refused = 0       # arrivals at one pose, and those refused on the branch test
@@ -343,7 +390,8 @@ def plan_cartesian(cell: Cell, qa: np.ndarray, qb: np.ndarray, *,
 
         i = a.nearest(target)
         grown = _steer(cell, step_mm, max_step, budget, a.nodes[i].q, a.nodes[i].pose,
-                       target, reach_mm=budget.extend_mm, rng=rng)
+                       target, reach_mm=budget.extend_mm, rng=rng,
+                       tally=tallies[forward])
         if grown is None:
             a, b, forward = b, a, not forward
             continue
@@ -357,7 +405,8 @@ def plan_cartesian(cell: Cell, qa: np.ndarray, qb: np.ndarray, *,
         cursor, cursor_pose, cursor_index = a.nodes[new].q, pose, new
         while time.perf_counter() < deadline:
             step = _steer(cell, step_mm, max_step, budget, cursor, cursor_pose,
-                          b.nodes[j].pose, reach_mm=budget.extend_mm, rng=rng)
+                          b.nodes[j].pose, reach_mm=budget.extend_mm, rng=rng,
+                          tally=tallies[forward])
             if step is None:
                 break
             link, cursor_pose = step
@@ -385,7 +434,8 @@ def plan_cartesian(cell: Cell, qa: np.ndarray, qb: np.ndarray, *,
                             opening=cell.opening_mm())
             if log:
                 log(f"      cartesian tree: joined after {iters} samples, "
-                    f"{len(start.nodes) + len(goal.nodes)} nodes, {len(route)} states")
+                    f"{len(start.nodes) + len(goal.nodes)} nodes, {len(route)} states"
+                    f"{_short_note(budget, tallies)}")
             return _checked(cell, route, max_step, qa, qb)
 
         # Every meeting so far has been at one pose with the two halves in different
@@ -411,7 +461,8 @@ def plan_cartesian(cell: Cell, qa: np.ndarray, qb: np.ndarray, *,
                 f"apart on one joint against the {budget.jump_rad:g} rad a straight move "
                 f"may change; a tool-line edge cannot turn a wrist, so this pair has no "
                 f"route here at any budget ({iters} samples, "
-                f"{len(start.nodes)} and {len(goal.nodes)} nodes)")
+                f"{len(start.nodes)} and {len(goal.nodes)} nodes"
+                f"{_short_note(budget, tallies)})")
 
         a, b, forward = b, a, not forward
 
@@ -419,10 +470,19 @@ def plan_cartesian(cell: Cell, qa: np.ndarray, qb: np.ndarray, *,
                     opening=cell.opening_mm())
     raise PlanningError(
         f"cartesian tree: no straight-line route after {iters} samples and "
-        f"{budget.seconds:g}s ({len(start.nodes)} and {len(goal.nodes)} nodes)"
+        f"{budget.seconds:g}s ({len(start.nodes)} and {len(goal.nodes)} nodes"
+        f"{_short_note(budget, tallies)})"
         + (f"; the two halves met at one pose {met} time"
            f"{'' if met == 1 else 's'} and were refused on the branch test every time"
            if met and refused == met else ""))
+
+
+def _short_note(budget: CartesianBudget, tallies: dict) -> str:
+    """How many nodes each tree owes to a shortened first station, or nothing when off."""
+    if budget.min_step_mm <= 0.0:
+        return ""
+    return (f"; {tallies[True].get('short', 0)} and {tallies[False].get('short', 0)} "
+            f"from shortened first stations")
 
 
 def _join(a: _Tree, ia: int, b: _Tree, ib: int, forward: bool) -> list[np.ndarray]:
