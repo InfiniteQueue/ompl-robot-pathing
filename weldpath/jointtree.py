@@ -151,14 +151,17 @@ class JointBudget:
     samples, not where they are, so it does not move that shell.
 
     ``direction_share`` is the share of random samples drawn by direction instead of by
-    position: a direction uniform over the joint-space sphere, then a distance uniform
-    along it from the growing tree's root to the edge of the sampling box, so nothing is
-    clipped and the direction is exactly the one drawn -- see :func:`_sample_direction`.
-    Uniform positions seen from a root near the edge of the box mostly lie towards its
-    middle.  These do not, at the price of reaching less far into the large parts of the
-    box.  They are uniform as seen from the root only, not from the nodes grown since, and
-    ``j2_bias`` is not applied to them.  0 is off, and draws nothing extra, so a seed
-    replays as it did before.
+    position: a direction drawn uniformly in tool travel at the growing tree's root, put
+    through the inverse of the Jacobian there, see :func:`_direction_map`
+    -- then a distance uniform along it from the root to the edge of the sampling box, so
+    nothing is clipped and the joint direction is exactly the one mapped -- see
+    :func:`_sample_direction`.  Uniform positions seen from a root near the edge of the
+    box mostly lie towards its middle, and uniform joint-space directions send the tool
+    some ways far more often than others.  These do neither, at the price of reaching less
+    far into the large parts of the box.  The tool keeps to its drawn direction only near
+    the root, where the Jacobian holds; they are uniform as seen from the root only, not
+    from the nodes grown since, and ``j2_bias`` is not applied to them.  0 is off, and
+    draws nothing extra, so a seed replays as it did before.
 
     ``min_step_rad`` is for a tree rooted somewhere tight.  An extend is checked in
     stations one ``max_step`` apart and keeps the stations that cleared, but a station is
@@ -189,6 +192,17 @@ class JointBudget:
     nothing it turns to another of the far tree's nodes, chosen the same way, rather than
     giving up.  A step that kept only a shortened station still carries on towards the
     same node, which is how a connect creeps along a slot.  1 is the nearest node alone.
+
+    ``balance`` gives the smaller tree more of the samples.  Strict alternation gives each
+    tree half, and where one end is pocketed and the other open the open tree takes its
+    half and grows hundreds of nodes while the pocketed one, failing most of its extends,
+    stays at a handful.  With this on, each sample's tree is drawn at random, the start
+    tree with the chance :func:`weldpath.candidates.start_share` gives from the two node
+    counts -- even while the trees match, ramping towards the smaller as the gap opens,
+    never past 90%.  It costs one random number per sample, so the samples still replay
+    from a seed, but which tree each is applied to now depends on the geometry, as do the
+    direction samples, which are drawn from the growing tree's root.  0 is strict
+    alternation and draws nothing extra.
     """
     seconds: float = 20.0           # wall clock before one gun opening is abandoned
     process_seconds: float = 20.0   # wall clock on better routes, once one is found
@@ -204,6 +218,7 @@ class JointBudget:
     min_step_rad: float = float(np.radians(3.0) / 8)  # retried first stations halve to this
     candidates: int = 3             # nodes one sample may grow from, the nearest first
     candidate_spacing_rad: float = 0.2  # how far apart in the metric those nodes must be
+    balance: float = 1.0            # ramp of samples towards the smaller tree; 0 alternates
     seed: int = 0
 
     @property
@@ -438,14 +453,59 @@ def _box(cell: Cell, qa: np.ndarray, qb: np.ndarray,
     return lo, hi
 
 
-def _sample_direction(rng: np.random.Generator, root: np.ndarray, lo: np.ndarray,
-                      hi: np.ndarray) -> np.ndarray:
-    """A configuration in a uniformly random direction from ``root``, inside the box.
+def _direction_map(cell: Cell, root: np.ndarray) -> np.ndarray | None:
+    """Joint motion per millimetre of tool travel at ``root``: a damped pseudo-inverse.
 
-    The distance is uniform between the root and wherever that direction leaves the box.
-    It draws the same amount whatever the root and the box are.
+    Its three columns are tool travel along world x, y and z, so a vector drawn uniformly
+    over those three and put through this is a joint direction whose first move sends the
+    tool an even way in space, by the least joint motion that does it -- which leaves the
+    tool's orientation free and puts the motion in the arm rather than the wrist.  Drawing
+    the tool's turn as well was tried and measured (2026-11-30, Path 1, three roots): the
+    wrist's three singular values are a tenth of the arm's or less, so the inverse handed
+    nearly every direction to the wrist and the tool travelled a tenth as far per radian.
+
+    The Jacobian is taken by forward differences at the root, one forward kinematics per
+    joint and one at the root, which a search pays once per tree -- the root does not
+    move.  The damping only keeps the inverse finite near a singularity;
+    :func:`_sample_direction` normalises what comes out, so it changes no direction away
+    from one.
+
+    ``None`` where the cell has no forward kinematics, as a stub cell may not, or the
+    Jacobian is not finite; directions are then drawn in joint space.
     """
-    u = rng.normal(size=len(root))
+    pose = getattr(cell, "pose_mm", None)
+    if pose is None:
+        return None
+    h = 1e-4
+    p0 = np.asarray(pose(root), dtype=float)[:3, 3]
+    cols = []
+    for j in range(len(root)):
+        q = np.array(root, dtype=float)
+        q[j] += h
+        cols.append((np.asarray(pose(q), dtype=float)[:3, 3] - p0) / h)
+    jac = np.column_stack(cols)
+    if not np.all(np.isfinite(jac)):
+        return None
+    u, s, vt = np.linalg.svd(jac, full_matrices=False)
+    if s.size == 0 or s[0] <= 0.0:
+        return None
+    damp = 1e-3 * s[0]
+    return vt.T @ np.diag(s / (s * s + damp * damp)) @ u.T
+
+
+def _sample_direction(rng: np.random.Generator, root: np.ndarray, lo: np.ndarray,
+                      hi: np.ndarray, dmap: np.ndarray | None = None) -> np.ndarray:
+    """A configuration in a random direction from ``root``, inside the box.
+
+    With ``dmap`` from :func:`_direction_map` the direction is uniform in tool travel at
+    the root and mapped to joints; without it, uniform over the joint-space sphere.  The
+    mapping is a linearisation, so the tool keeps to that direction only near the root.
+    The distance is uniform between the root and wherever that direction leaves the box.
+    It draws the same amount whatever the root, the box and the map are: one normal per
+    joint, of which the map uses the first three, and one uniform.
+    """
+    z = rng.normal(size=len(root))
+    u = z if dmap is None else dmap @ z[:dmap.shape[1]]
     share = rng.uniform()
     u /= max(float(np.linalg.norm(u)), 1e-12)
     wall = np.where(u > 0.0, hi, lo)
@@ -479,8 +539,8 @@ def plan_joint(cell: Cell, qa: np.ndarray, qb: np.ndarray, *,
                budget: JointBudget | None = None, log=None) -> list[np.ndarray]:
     """A route of joint moves from ``qa`` to ``qb``, clear under the cell's own check.
 
-    Bidirectional RRT-Connect: the trees swap each iteration, so whichever is having the
-    easier time of it keeps being the one that explores, and after every extend the tree
+    Bidirectional RRT-Connect: the trees take turns -- alternately, or with
+    ``JointBudget.balance`` weighted towards the smaller -- and after every extend the tree
     that just grew reaches greedily for the other.  That is the same arrangement
     :func:`weldpath.cartesian.plan_cartesian` uses, which is the point -- the framework is
     held fixed and only the edge changes, so a difference in what the two solve is a
@@ -523,6 +583,9 @@ def plan_joint(cell: Cell, qa: np.ndarray, qb: np.ndarray, *,
     tallies = {True: {}, False: {}}
     box = _box(cell, qa, qb, budget)
     tries = max(1, int(budget.candidates))
+    # Per tree, keyed as ``tallies`` is: joint motion per unit of tool motion at its root.
+    dmaps = ({True: _direction_map(cell, qa), False: _direction_map(cell, qb)}
+             if budget.direction_share > 0.0 else {True: None, False: None})
 
     def note(key: str) -> None:
         tallies[forward][key] = tallies[forward].get(key, 0) + 1
@@ -530,15 +593,21 @@ def plan_joint(cell: Cell, qa: np.ndarray, qb: np.ndarray, *,
     iters = 0
     while iters < budget.max_iters and time.perf_counter() < deadline:
         iters += 1
+        if budget.balance > 0.0:
+            # Drawn every sample, so the draws stay in step whichever tree it picks.
+            forward = rng.uniform() < candidates.start_share(
+                len(start.nodes), len(goal.nodes), budget.balance)
+            a, b = (start, goal) if forward else (goal, start)
+        note("turn")
         aimed = rng.uniform() < budget.goal_bias
-        # The second draw is only made where the setting is on, and which tree is growing
-        # alternates whatever the geometry says, so a seed still replays its samples.
+        # The direction draw is only made where the setting is on, so a seed replays its
+        # samples as it did before that setting existed.
         directed = (not aimed and budget.direction_share > 0.0
                     and rng.uniform() < budget.direction_share)
         if aimed:
             drawn = b.nodes[0].q
         elif directed:
-            drawn = _sample_direction(rng, a.nodes[0].q, *box)
+            drawn = _sample_direction(rng, a.nodes[0].q, *box, dmaps[forward])
         else:
             drawn = _sample(rng, cell, qa, qb, budget)
 
@@ -639,6 +708,8 @@ def _note(budget: JointBudget, tallies: dict) -> str:
         return f"{tallies[True].get(key, 0)} and {tallies[False].get(key, 0)}"
 
     out = ""
+    if budget.balance > 0.0:
+        out += f"; {pair('turn')} samples taken"
     if budget.min_step_rad > 0.0:
         out += f"; {pair('short')} from shortened first stations"
     if budget.candidates > 1:

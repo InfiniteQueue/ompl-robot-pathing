@@ -103,6 +103,11 @@ class CartesianBudget:
     degree of turn.  As in the joint tree, any station whose binding measure is between
     half its cap and the whole of it gets exactly three.
 
+    ``balance`` is the joint tree's ``JointBudget.balance``: each sample's tree drawn with
+    the smaller one's chance ramping up as the node counts part, never past 90%; 0 is
+    strict alternation.  This tree's samples already depend on the geometry once a branch
+    seed has been drawn, so it costs no replay that was not already lost.
+
     ``candidates`` and ``candidate_spacing_mm`` are the joint tree's
     ``JointBudget.candidates`` and ``candidate_spacing_rad``, the spacing measured in this
     tree's own metric: tool travel plus turn at ``orient_weight_mm_per_rad``.
@@ -127,6 +132,7 @@ class CartesianBudget:
     min_step_mm: float = 7.0 / 8    # retried first stations halve to this; 0 never retries
     candidates: int = 3             # nodes one sample may grow from, the nearest first
     candidate_spacing_mm: float = 40.0  # how far apart in the metric those nodes must be
+    balance: float = 1.0            # ramp of samples towards the smaller tree; 0 alternates
 
     @property
     def enabled(self) -> bool:
@@ -395,8 +401,8 @@ def plan_cartesian(cell: Cell, qa: np.ndarray, qb: np.ndarray, *,
     """A route from ``qa`` to ``qb`` whose every move is a straight line of the tool.
 
     Bidirectional, because both ends are given and growing from one of them alone throws
-    away half of what is known.  The trees swap each iteration, so whichever is having the
-    easier time of it keeps being the one that explores.
+    away half of what is known.  The trees take turns -- alternately, or with
+    ``CartesianBudget.balance`` weighted towards the smaller.
 
     Stations along each edge are spaced by ``Cell.tcp_check_mm`` -- the same tool-space
     step the joint-space check subdivides on, read from the cell rather than passed in so
@@ -437,6 +443,11 @@ def plan_cartesian(cell: Cell, qa: np.ndarray, qb: np.ndarray, *,
     worst = 0.0             # furthest apart two such arrivals were, on any one joint
     while iters < budget.max_iters and time.perf_counter() < deadline:
         iters += 1
+        if budget.balance > 0.0:
+            forward = rng.uniform() < candidates.start_share(
+                len(start.nodes), len(goal.nodes), budget.balance)
+            a, b = (start, goal) if forward else (goal, start)
+        note("turn")
         target = (b.nodes[0].pose if rng.uniform() < budget.goal_bias
                   else _sample(rng, pa, pb, budget))
 
@@ -576,6 +587,8 @@ def _note(budget: CartesianBudget, tallies: dict) -> str:
         return f"{tallies[True].get(key, 0)} and {tallies[False].get(key, 0)}"
 
     out = ""
+    if budget.balance > 0.0:
+        out += f"; {pair('turn')} samples taken"
     if budget.min_step_mm > 0.0:
         out += f"; {pair('short')} from shortened first stations"
     if budget.candidates > 1:

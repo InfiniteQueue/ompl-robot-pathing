@@ -216,7 +216,7 @@ def build_parser() -> argparse.ArgumentParser:
                         "run costs this long in the worst case, so it multiplies with "
                         "--phase-one-runs (default: %(default)g)")
     #PHASE TWO: FIND ANY ROUTE AT ALL, WHERE A GAP STILL HAS TO BE JOINED
-    p.add_argument("--phase-two-max-runs", type=int, default=2, metavar="N",
+    p.add_argument("--phase-two-max-runs", type=int, default=10, metavar="N",
                    help="most sampling-planner runs allowed in phase two, which stops at "
                         "the first solution rather than sampling for a better one. Phase "
                         "two is no longer a stage of a transit: a transit that defeats "
@@ -462,10 +462,12 @@ def build_parser() -> argparse.ArgumentParser:
     #JOINT TREE: SHARE OF SAMPLES DRAWN BY DIRECTION RATHER THAN POSITION
     p.add_argument("--joint-tree-direction-share", type=float, default=0.0, metavar="X",
                    help="share of the joint tree's random samples, 0 to 1, drawn as a "
-                        "uniformly random joint-space direction from the growing tree's "
-                        "root, at a uniform distance up to the edge of the sampling box. "
-                        "Uniformly drawn positions seen from a root near a joint limit "
-                        "mostly lie towards the middle of the ranges; these favour no "
+                        "direction from the growing tree's root, at a uniform distance up "
+                        "to the edge of the sampling box. The direction is uniform in tool "
+                        "travel at the root, mapped to the least joint motion that makes it "
+                        "through the Jacobian there, so near the root the tool is sent every "
+                        "way about equally. Uniformly drawn positions seen from a root near a "
+                        "joint limit mostly lie towards the middle of the ranges; these favour no "
                         "direction, so one pointing outward is asked for far more often "
                         "and one pointing into the large parts of the box far less. "
                         "--joint-tree-j2-bias is not applied to them. 0 is off "

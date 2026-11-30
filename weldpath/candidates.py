@@ -62,3 +62,23 @@ def next_candidate(d: np.ndarray, tried: list[int], tried_d: list[np.ndarray],
     near = near[ok]
     score = d[near] / ratio(tries[near], gain[near])
     return int(near[int(np.argmin(score))])
+
+
+# The least share of samples either tree is given, however lopsided the two become: the
+# tree that has escaped still has to come some of the way to meet the one that has not.
+BALANCE_FLOOR = 0.1
+
+
+def start_share(n_start: int, n_goal: int, balance: float) -> float:
+    """The chance the start tree is the one grown this sample, from the two trees' sizes.
+
+    Each tree's weight is the *other* tree's node count raised to ``balance``, so trees of
+    one size share the samples evenly and the smaller tree's share ramps up as the gap
+    opens: at ``balance`` 1, 2 to 1 gives the smaller two thirds, and from about 9 to 1 it
+    is held at ``1 - BALANCE_FLOOR``.  Larger ``balance`` ramps faster.  Node counts
+    include the short nodes a shortened first station adds, so a tree creeping out of a
+    slot counts as larger than the ground it covers, which hands samples back sooner.
+    """
+    ws = float(max(n_goal, 1)) ** balance
+    wg = float(max(n_start, 1)) ** balance
+    return min(max(ws / (ws + wg), BALANCE_FLOOR), 1.0 - BALANCE_FLOOR)

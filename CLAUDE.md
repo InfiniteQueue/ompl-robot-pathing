@@ -57,9 +57,12 @@ meant to hold a guarantee over time, it has to be committed, as that one was.
   `plan_joint` draws the same amount from it every iteration and from nothing else, so
   for the joint tree a seed replays the sample sequence exactly: reconstruct the draw
   sequence and iteration *k*'s sample is the configuration drawn on its *k*th draw.
-  Geometry does not change the samples. It does change which nodes an extend grows from
-  (`--joint-tree-candidates` tries others when the nearest cannot move) and so, through
-  `--joint-tree-j2-bias`, which is applied from that node, the exact point aimed at. **Not
+  Geometry does not change the samples drawn by position. It does change which tree each
+  sample is given to (`JointBudget.balance` favours the one with fewer nodes; at 0 they
+  alternate), and so which root a `--joint-tree-direction-share` sample is drawn from;
+  and which nodes an extend grows from (`--joint-tree-candidates` tries others when the
+  nearest cannot move) and so, through `--joint-tree-j2-bias`, which is applied from
+  that node, the exact point aimed at. **Not
   so for `plan_cartesian`:** `cartesian._steer` draws `branch_seeds` scattered IK seeds
   from the same generator whenever an extend's continuing solve fails, so after the first
   such failure its later samples depend on the geometry and the gun opening as well. The
