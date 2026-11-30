@@ -460,7 +460,7 @@ def build_parser() -> argparse.ArgumentParser:
                         "joint 3 sets far more than joint 2. 1 is the unbiased search "
                         "(default: %(default)g)")
     #JOINT TREE: SHARE OF SAMPLES DRAWN BY DIRECTION RATHER THAN POSITION
-    p.add_argument("--joint-tree-direction-share", type=float, default=0.8, metavar="X",
+    p.add_argument("--joint-tree-direction-share", type=float, default=0.5, metavar="X",
                    help="share of the joint tree's random samples, 0 to 1, drawn as a "
                         "direction from the growing tree's root, at a uniform distance up "
                         "to the edge of the sampling box. The direction is uniform in tool "

@@ -214,7 +214,7 @@ class JointBudget:
     margin_rad: float | None = None  # confine sampling to the endpoints' box, inflated
     weights: tuple | None = None    # per-joint scaling before the metric; None is unit
     j2_bias: float = 2.0            # joint 2's share of an extend, stretched; 1 is none
-    direction_share: float = 0.8    # share of samples drawn by direction from the root
+    direction_share: float = 0.5    # share of samples drawn by direction from the root
     min_step_rad: float = float(np.radians(3.0) / 8)  # retried first stations halve to this
     candidates: int = 3             # nodes one sample may grow from, the nearest first
     candidate_spacing_rad: float = 0.2  # how far apart in the metric those nodes must be
