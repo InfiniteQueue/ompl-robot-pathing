@@ -1816,16 +1816,19 @@ A selection; `python main.py --help` lists every flag with its current default.
 | `--check-step-mm` | 7 | tool-space companion to it; also the station spacing along a linear move |
 | `--segment-length-rad` | 0.025 | collision resolution inside the sampling planner, as OMPL's `longest_valid_segment_length`; coarser is quicker and refuses more routes for stepping over something |
 | `--phase-one-runs` | 20 | sampling-planner runs per transit (the joint tree by default), keeping the cheapest that solves |
-| `--phase-one-solve-seconds` | 30 | how long one of those runs may search |
+| `--phase-one-solve-seconds` | 30 | how long one of those runs may search. Bounds OMPL, and the joint tree only under `--phase-one-samples 0` |
+| `--phase-one-samples` | 180 | how many samples one joint-tree run draws before giving up, so it makes the same attempt on any machine; only `--segment-minutes` bounds its time. About 30 s at the median rate measured on 2026-11-30. 0 uses the seconds |
 | `--finish-attempts` | 4 | candidate routes a transit may offer to the finishing passes before it is given up on, cheapest first. A route refused by the stop-band clearing or the final verification is refused for its own shape, so the next one is worth trying; 1 is the old behaviour |
-| `--cartesian-solve-seconds` | 120 | time at one gun opening before the tree gives that opening up as having no route, spent on every transit the band is on for; 0 disables the tree. `--cartesian-seconds` still works |
+| `--cartesian-solve-seconds` | 120 | time at one gun opening before the tree gives that opening up as having no route, spent on every transit the band is on for; 0 disables the tree. `--cartesian-seconds` still works. Abandons an opening only under `--cartesian-solve-samples 0` |
+| `--cartesian-solve-samples` | 70 | samples drawn at one gun opening, over every seed, before the tree gives that opening up; only `--segment-minutes` bounds their time. About 120 s at the median rate measured on 2026-11-30. 0 uses the seconds |
 | `--cartesian-process-seconds` | 40 | how long one opening is searched after its first route there, from new seeds, keeping the cheapest |
 | `--cartesian-gun-openings` | 3 | least gun openings the tree attempts per transit, capped by `--min-gun-openings`. Multiplies the two figures above |
 | `--cartesian-margin-mm` | 300 | how far outside the box its two endpoints span the tree samples. A hard wall on how far the tool may be put from the straight line, so on an extraction it bounds how deep a pocket can be backed out of |
 | `--cartesian-wide-box-mm` | 300 | how far clear of the panels and tooling a second, wider box stands, offered to a detour's extraction legs after a seed has failed; the box sampled then encloses both. 0 leaves it out |
 | `--cartesian-recut` | true | cut a Cartesian-tree route where it leaves the band and replan the parts outside it with phases one and two |
 | `--phase-two-max-runs` | 10 | sampling-planner runs for a gap the recut has to join, and for a detour's traverse, stopping at the first solution. No longer a stage of a transit |
-| `--phase-two-solve-seconds` | 240 | how long one of those runs may search |
+| `--phase-two-solve-seconds` | 240 | how long one of those runs may search. Bounds OMPL, and the joint tree only under `--phase-two-samples 0` |
+| `--phase-two-samples` | 1400 | how many samples one of those joint-tree runs draws before giving up, in place of the seconds; about 240 s at the same median rate. 0 uses the seconds |
 | `--segment-minutes` | 60 | wall clock for one segment's search; past it the segment is reported as failed and the run moves on. 0 removes the limit |
 | `--workers` | 0 | how many attempts run at once, on threads. 0 is one per core bar one, capped at 8. Reaches the Cartesian tree (one thread per gun opening), the joint tree's phase one (one per run) and the refinement, which is deferred until every segment has been searched and then run a segment per thread; OMPL stays sequential. 1 runs everything inline |
 | `--refine-attempts` | 1 | how many times each segment's shortcut and polish are run, the quickest kept. Every attempt is a job in the one deferred queue, so attempts fill the threads alongside other segments rather than waiting their turn |

@@ -2200,9 +2200,21 @@ class OmplBudget:
     carries its own per-run budget: a transit that beat phase one is usually one where
     restarting the tree is the problem, so the time that helps is a longer single search
     rather than another shake of the sampler.
+
+    **A joint-tree run is bounded by samples, not seconds.**  ``phase_one_samples`` and
+    ``phase_two_samples`` are how many samples one run of the joint tree draws before it
+    is given up, and while either is above zero that phase's seconds do not bound the
+    joint tree at all -- only the segment's own clock does.  The point is that a run
+    abandoned has made the same attempt on any machine and under any load, which a time
+    limit cannot say: the same 30 s drew 50 samples on one segment and 215 on another
+    (2026-11-30).  The defaults are the current build's median rate, 5.9 samples a
+    second over 67 runs that ended on the clock, times the seconds they replace, so a
+    median run costs about what it did.  OMPL takes only a time, so it keeps the seconds.
     """
     phase_one_runs: int = 5
     phase_one_seconds: float = DEFAULT_PLANNING_TIME
+    phase_one_samples: int = 180    # joint tree samples per phase-one run; 0 uses seconds
+    phase_two_samples: int = 1400   # ...per phase-two run
     # Phase two is no longer a stage of a transit -- the detour through the fallback
     # poses took its place.  These are what ``_recut_outside_band`` still spends: a gap
     # inside a Cartesian route is a small join at one fixed opening, and "any route" with
@@ -2912,7 +2924,8 @@ def _plan_detour(cell: Cell, qa: np.ndarray, qb: np.ndarray, *, poses: list,
     # solver that can cross an inverse-kinematics branch not merely unpreferred but unbuilt.
     traverse_ompl = replace(cfg.ompl,
                             phase_one_runs=cfg.ompl.phase_two_max_runs,
-                            phase_one_seconds=cfg.ompl.phase_two_seconds)
+                            phase_one_seconds=cfg.ompl.phase_two_seconds,
+                            phase_one_samples=cfg.ompl.phase_two_samples)
 
     # The tree is kept only where even that leaves nothing to search with.  Both budgets at
     # zero means there is no joint solver to hand the leg to, and the straight chord on its
@@ -2981,7 +2994,10 @@ def _plan_detour(cell: Cell, qa: np.ndarray, qb: np.ndarray, *, poses: list,
     runs = traverse_ompl.phase_one_runs
     log(f"      detour: {n} legs through {', '.join(names[1:-1])} over "
         f"{_openings_note(options)}, {solvers}, at up to {runs} sampling run"
-        f"{'' if runs == 1 else 's'} of {traverse_ompl.phase_one_seconds:g}s per leg")
+        f"{'' if runs == 1 else 's'} of "
+        + _run_limit_note(cfg.joint is not None, traverse_ompl.phase_one_seconds,
+                          traverse_ompl.phase_one_samples)
+        + " per leg")
 
     solved: list[list[Run] | None] = [None] * n
     raws: list[list[np.ndarray]] = [[] for _ in range(n)]
@@ -3288,6 +3304,11 @@ def _opening_stream(named: list[float] | None, widest: float, round_mm: float,
             break
         else:
             return
+
+
+def _run_limit_note(joint: bool, seconds: float, samples: int) -> str:
+    """What one sampling run is bounded by, for the log: its samples, or its seconds."""
+    return f"{samples} samples" if joint and samples > 0 else f"{seconds:g}s"
 
 
 def _openings_note(cycle: list[float | None]) -> str:
@@ -3666,8 +3687,10 @@ class _Sampler:
         runs = self.ompl.phase_one_runs
         threads = (parallel.threads(runs, self.workers) if self.joint is not None
                    else 1)
-        self.log(f"      {label}: {runs} runs of "
-                 f"{self.ompl.phase_one_seconds:g}s each over {_openings_note(cycle)}, "
+        seconds, samples = self._per_run(self.ompl.phase_one_seconds,
+                                         self.ompl.phase_one_samples)
+        limit = _run_limit_note(self.joint is not None, self.ompl.phase_one_seconds, samples)
+        self.log(f"      {label}: {runs} runs of {limit} each over {_openings_note(cycle)}, "
                  f"keeping the cheapest that solves"
                  + (f", {threads} at once" if threads > 1 else ""))
         # Seeds are handed out here rather than drawn from the counter inside the run, so
@@ -3683,11 +3706,10 @@ class _Sampler:
             def job(log) -> "_Solution | None":
                 if self.deadline.expired:
                     return None
-                return self._run(qa, qb,
-                                 self.deadline.clamp(self.ompl.phase_one_seconds),
+                return self._run(qa, qb, self.deadline.clamp(seconds),
                                  f"{label} run {index + 1}",
                                  cycle[index % len(cycle)],
-                                 cell=view, seed=first + index, log=log)
+                                 cell=view, seed=first + index, log=log, samples=samples)
 
             return job
 
@@ -3724,8 +3746,11 @@ class _Sampler:
         tree_runs = max(cartesian_runs, 0) if cartesian_run is not None else 0
         if not ompl_runs and not tree_runs:
             return []
-        self.log(f"      {label}: up to {ompl_runs} runs of "
-                 f"{self.ompl.phase_two_seconds:g}s each over {_openings_note(cycle)}"
+        seconds, samples = self._per_run(self.ompl.phase_two_seconds,
+                                         self.ompl.phase_two_samples)
+        limit = _run_limit_note(self.joint is not None, self.ompl.phase_two_seconds, samples)
+        self.log(f"      {label}: up to {ompl_runs} runs of {limit} each over "
+                 f"{_openings_note(cycle)}"
                  + (f", with {tree_runs} Cartesian search"
                     f"{'' if tree_runs == 1 else 'es'} spread through them" if tree_runs
                     else "")
@@ -3736,9 +3761,9 @@ class _Sampler:
                 return []
             if is_ompl:
                 used += 1
-                found = self._run(qa, qb,
-                                  self.deadline.clamp(self.ompl.phase_two_seconds),
-                                  f"{label} run {used}", cycle[(used - 1) % len(cycle)])
+                found = self._run(qa, qb, self.deadline.clamp(seconds),
+                                  f"{label} run {used}", cycle[(used - 1) % len(cycle)],
+                                  samples=samples)
             else:
                 tree_used += 1
                 found = cartesian_run(cycle[(tree_used - 1) % len(cycle)], tree_used)
@@ -3758,10 +3783,22 @@ class _Sampler:
                       or self.phase_two(qa, qb, f"{prefix}phase 2", rotation=rotation))
         return _cheapest(candidates, self.log) if candidates else None
 
+    def _per_run(self, seconds: float, samples: int) -> tuple[float, int]:
+        """One run's limits: the joint tree's samples where set, otherwise its seconds.
+
+        A joint-tree run with a sample limit has no time limit of its own -- it gets the
+        segment's clock and nothing shorter, so what it is given up after is the number of
+        samples it drew.  OMPL takes only a time, and a sample limit of 0 asks for the old
+        behaviour, so both of those keep ``seconds`` and no sample limit.
+        """
+        if self.joint is not None and samples > 0:
+            return float("inf"), int(samples)
+        return seconds, 0
+
     def _run(self, qa: np.ndarray, qb: np.ndarray, planning_time: float,
              label: str, opening: float | None = None, *,
              cell: Cell | None = None, seed: int | None = None,
-             log=None) -> _Solution | None:
+             log=None, samples: int = 0) -> _Solution | None:
         """One sampling-planner solve, scored and reported.  ``None`` when it did not solve.
 
         ``cell``, ``seed`` and ``log`` are what a run needs to be one of several in the
@@ -3772,7 +3809,7 @@ class _Sampler:
         """
         if self.joint is not None:
             return self._run_joint(qa, qb, planning_time, label, opening,
-                                   cell=cell, seed=seed, log=log)
+                                   cell=cell, seed=seed, log=log, samples=samples)
         with self.cell.gun_opening(opening):
             # The gun is not an inverse-kinematics variable but it is very much a state
             # one, and the planner reads the state the environment is holding rather than
@@ -3814,8 +3851,11 @@ class _Sampler:
     def _run_joint(self, qa: np.ndarray, qb: np.ndarray, planning_time: float,
                    label: str, opening: float | None, *,
                    cell: Cell | None = None, seed: int | None = None,
-                   log=None) -> _Solution | None:
+                   log=None, samples: int = 0) -> _Solution | None:
         """:meth:`_run` through the joint-space tree -- ``--joint-tree``.
+
+        ``samples`` above zero is how many samples the search may draw, in place of the
+        tree's own ``max_iters``; see :meth:`_per_run`.
 
         The same question, the same budget and the same scoring, so a run of this is
         comparable with a run of OMPL on the figures in the log.  Three differences are
@@ -3865,7 +3905,9 @@ class _Sampler:
                 route = plan_joint(cell, qa, qb, max_step=self.check_step,
                                    label=f"{label}{note}",
                                    budget=replace(self.joint, seconds=planning_time,
-                                                  seed=seed))
+                                                  seed=seed,
+                                                  max_iters=(samples if samples > 0
+                                                             else self.joint.max_iters)))
             except PlanningError as exc:
                 self.message = str(exc)
                 log(f"      {label}{at}: {self.message} "
@@ -4083,13 +4125,18 @@ def _cartesian_route(cell: Cell, qa: np.ndarray, qb: np.ndarray, budget: "Cartes
                      *, seconds: float, seed: int, opening: float | None,
                      check_step: float, label: str, log,
                      zone: "LinearZone | None" = None,
-                     gun: "GunPreference | None" = None) -> _Solution | None:
+                     gun: "GunPreference | None" = None,
+                     samples: int = 0, spent: list | None = None) -> _Solution | None:
     """One Cartesian search at one gun opening, scored as phase one scores its own.
 
     The gun is not a detail of the check here but part of the shape being steered around:
     a tip 150 mm open sweeps a corridor a tip closed never enters, and the tree's every
     edge is a straight move of that tool.  So a search that failed says something about
     the opening it ran at and nothing about any other.
+
+    ``samples`` above zero is how many samples the search may draw, in place of the
+    tree's own ``max_iters``.  A search that fails appends to ``spent`` how many it drew,
+    at least one, so a caller counting an opening's samples always moves on.
     """
     from .cartesian import plan_cartesian    # deferred: cartesian.py reads this module
     t0 = time.time()
@@ -4098,8 +4145,12 @@ def _cartesian_route(cell: Cell, qa: np.ndarray, qb: np.ndarray, budget: "Cartes
         try:
             route = plan_cartesian(cell, qa, qb, max_step=check_step, log=log,
                                    label=f"{label}{_gun_note(opening)}",
-                                   budget=replace(budget, seconds=seconds, seed=seed))
+                                   budget=replace(budget, seconds=seconds, seed=seed,
+                                                  max_iters=(samples if samples > 0
+                                                             else budget.max_iters)))
         except PlanningError as exc:
+            if spent is not None:
+                spent.append(max(1, int(getattr(exc, "samples", 0))))
             log(f"      {exc} ({label}{_gun_note(opening)}, {time.time() - t0:.1f}s)")
             return None
         cost, plain = _path_cost(cell, route, check_step, zone=zone,
@@ -4174,7 +4225,8 @@ def _cartesian_solutions(cell: Cell, qa: np.ndarray, qb: np.ndarray,
     """Cartesian-tree routes for one transit, each scored as phase one scores its own.
 
     **The budgets are per gun opening.**  Each opening in turn is searched from
-    successive seeds until one solves or ``budget.seconds`` has passed, at which point that
+    successive seeds until one solves or ``budget.samples`` samples have been drawn over
+    all of them (``budget.seconds`` has passed, where ``samples`` is 0), at which point that
     opening is abandoned; once it has solved, further searches run until
     ``budget.process_seconds`` has passed *since that first route*.
     ``budget.gun_openings`` openings are attempted, taken in order from the same rotation
@@ -4219,7 +4271,8 @@ def _cartesian_solutions(cell: Cell, qa: np.ndarray, qb: np.ndarray,
     openings = rotation[:wanted]
     threads = parallel.threads(len(openings), workers)
     log(f"      cartesian tree: {_openings_note(openings)}, up to "
-        f"{budget.seconds:g}s on {'each' if wanted > 1 else 'it'} to find a route in "
+        + (f"{budget.samples} samples" if budget.samples > 0 else f"{budget.seconds:g}s")
+        + f" on {'each' if wanted > 1 else 'it'} to find a route in "
         f"linear space and {budget.process_seconds:g}s more on better ones"
         + (f", {threads} openings at once" if threads > 1 else ""))
     # Primed here, where it is paid once, rather than inside an attempt, where every
@@ -4240,9 +4293,19 @@ def _cartesian_solutions(cell: Cell, qa: np.ndarray, qb: np.ndarray,
             solved: float | None = None
             seeds = 0
             wide: tuple | None = None
+            spent: list[int] = []       # samples each failed seed drew, before a route
             while True:
-                left = deadline.clamp((began + budget.seconds if solved is None else
-                                       solved + budget.process_seconds) - time.time())
+                if solved is None and budget.samples > 0:
+                    # Abandoned on samples drawn over every seed, not on the clock, so
+                    # only the segment's clock bounds the searches until then.
+                    samples = budget.samples - sum(spent)
+                    if samples <= 0:
+                        break
+                    left = deadline.clamp(float("inf"))
+                else:
+                    samples = 0
+                    left = deadline.clamp((began + budget.seconds if solved is None else
+                                           solved + budget.process_seconds) - time.time())
                 if left <= 0.0:
                     # Whether this was the opening's clock or the segment's, there is
                     # nothing more to do at this opening.  Which of the two it was is
@@ -4273,7 +4336,7 @@ def _cartesian_solutions(cell: Cell, qa: np.ndarray, qb: np.ndarray,
                     check_step=check_step,
                     label=f"cartesian tree opening {index + 1} run {seeds}"
                           + (" (wide box)" if use is not budget else ""),
-                    log=log)
+                    log=log, samples=samples, spent=spent)
                 if got is not None:
                     found.append(got)
                     if solved is None:

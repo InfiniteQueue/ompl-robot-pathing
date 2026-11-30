@@ -111,8 +111,19 @@ class CartesianBudget:
     ``candidates`` and ``candidate_spacing_mm`` are the joint tree's
     ``JointBudget.candidates`` and ``candidate_spacing_rad``, the spacing measured in this
     tree's own metric: tool travel plus turn at ``orient_weight_mm_per_rad``.
+
+    ``samples`` is how many samples one gun opening's searches may draw between them
+    before that opening is abandoned, counted over every seed it restarts from.  While it
+    is above zero ``seconds`` does not bound that search -- only the segment's own clock
+    does -- so an opening given up has had the same attempt on any machine and under any
+    load.  The search after an opening's first route is still timed by
+    ``process_seconds``: that is spent looking for a better route, not deciding whether
+    there is one.  The default, 70, is the current build's median rate (0.56 samples a
+    second over 34 searches that ended on the clock, 2026-11-30) times the 120 s it
+    replaces.  0 abandons the opening on ``seconds`` instead.
     """
     seconds: float = 20.0           # wall clock before one gun opening is abandoned
+    samples: int = 70               # samples before one gun opening is abandoned; 0 times it
     process_seconds: float = 20.0   # wall clock on better routes, once one is found
     gun_openings: int = 3           # least openings attempted, where that many exist
     max_iters: int = 4000           # sample budget, whichever runs out first
@@ -419,7 +430,8 @@ def plan_cartesian(cell: Cell, qa: np.ndarray, qb: np.ndarray, *,
     """
     budget = budget or CartesianBudget()
     rng = np.random.default_rng(budget.seed)
-    deadline = time.perf_counter() + budget.seconds
+    began = time.perf_counter()
+    deadline = began + budget.seconds
     step_mm = float(getattr(cell, "tcp_check_mm", 0.0)) or float("inf")
 
     pa, pb = cell.pose_mm(qa), cell.pose_mm(qb)
@@ -555,26 +567,37 @@ def plan_cartesian(cell: Cell, qa: np.ndarray, qb: np.ndarray, *,
         if refused >= budget.branch_refusals and refused == met:
             treetrace.offer(label, start, goal, "cartesian", seed=budget.seed,
                             opening=cell.opening_mm())
-            raise PlanningError(
+            raise _spent(PlanningError(
                 f"cartesian tree: the two halves met at one tool pose {met} times and "
                 f"arrived in a different configuration every time, up to {worst:.3f} rad "
                 f"apart on one joint against the {budget.jump_rad:g} rad a straight move "
                 f"may change; a tool-line edge cannot turn a wrist, so this pair has no "
                 f"route here at any budget ({iters} samples, "
                 f"{len(start.nodes)} and {len(goal.nodes)} nodes"
-                f"{_note(budget, tallies)})")
+                f"{_note(budget, tallies)})"), iters)
 
         a, b, forward = b, a, not forward
 
     treetrace.offer(label, start, goal, "cartesian", seed=budget.seed,
                     opening=cell.opening_mm())
-    raise PlanningError(
+    raise _spent(PlanningError(
         f"cartesian tree: no straight-line route after {iters} samples and "
-        f"{budget.seconds:g}s ({len(start.nodes)} and {len(goal.nodes)} nodes"
+        f"{time.perf_counter() - began:.0f}s ({len(start.nodes)} and {len(goal.nodes)} nodes"
         f"{_note(budget, tallies)})"
         + (f"; the two halves met at one pose {met} time"
            f"{'' if met == 1 else 's'} and were refused on the branch test every time"
-           if met and refused == met else ""))
+           if met and refused == met else "")), iters)
+
+
+def _spent(exc: PlanningError, samples: int) -> PlanningError:
+    """``exc`` carrying how many samples the search drew, for a caller counting them.
+
+    The per-opening loop in :func:`weldpath.planning._cartesian_solutions` abandons an
+    opening on samples drawn over all its seeds, and a failed search returns nothing else
+    to count them by.
+    """
+    exc.samples = int(samples)
+    return exc
 
 
 def _note(budget: CartesianBudget, tallies: dict) -> str:

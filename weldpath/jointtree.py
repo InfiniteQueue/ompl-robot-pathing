@@ -566,7 +566,8 @@ def plan_joint(cell: Cell, qa: np.ndarray, qb: np.ndarray, *,
     """
     budget = budget or JointBudget()
     rng = np.random.default_rng(budget.seed)
-    deadline = time.perf_counter() + budget.seconds
+    began = time.perf_counter()
+    deadline = began + budget.seconds
     w = None if budget.weights is None else np.asarray(budget.weights, dtype=float)
 
     qa = np.asarray(qa, dtype=float)
@@ -694,7 +695,8 @@ def plan_joint(cell: Cell, qa: np.ndarray, qb: np.ndarray, *,
     treetrace.offer(label, start, goal, "joint", seed=budget.seed,
                     opening=cell.opening_mm())
     raise PlanningError(
-        f"joint tree: no route after {iters} samples and {budget.seconds:g}s "
+        f"joint tree: no route after {iters} samples and "
+        f"{time.perf_counter() - began:.0f}s "
         f"({len(start.nodes)} and {len(goal.nodes)} nodes{_note(budget, tallies)})")
 
 

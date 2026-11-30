@@ -214,7 +214,19 @@ def build_parser() -> argparse.ArgumentParser:
                    metavar="SECONDS",
                    help="how long one phase-one run may search before giving up. Every "
                         "run costs this long in the worst case, so it multiplies with "
-                        "--phase-one-runs (default: %(default)g)")
+                        "--phase-one-runs. Bounds OMPL, and the joint tree only under "
+                        "--phase-one-samples 0 (default: %(default)g)")
+    #PHASE ONE RUN LENGTH IN SAMPLES, FOR THE JOINT TREE
+    p.add_argument("--phase-one-samples", type=int, default=180, metavar="N",
+                   help="how many samples one phase-one run of the joint tree draws before "
+                        "giving up, in place of --phase-one-solve-seconds, so a run given "
+                        "up has made the same attempt on any machine and under any load; "
+                        "only --segment-minutes bounds its time. The default is the "
+                        "median rate measured on 2026-11-30 (5.9 samples a second) times "
+                        "the 30 s it replaces, so a median run costs about what it did, "
+                        "but one segment's samples can cost several times another's. "
+                        "0 times runs by --phase-one-solve-seconds instead "
+                        "(default: %(default)s)")
     #PHASE TWO: FIND ANY ROUTE AT ALL, WHERE A GAP STILL HAS TO BE JOINED
     p.add_argument("--phase-two-max-runs", type=int, default=10, metavar="N",
                    help="most sampling-planner runs allowed in phase two, which stops at "
@@ -233,7 +245,15 @@ def build_parser() -> argparse.ArgumentParser:
                         "--phase-one-solve-seconds: where this is reached, restarting the "
                         "tree is usually the problem, so a longer single search helps "
                         "where another short one does not. See --phase-two-max-runs for "
-                        "what still reaches it (default: %(default)g)")
+                        "what still reaches it. Bounds OMPL, and the joint tree only under "
+                        "--phase-two-samples 0 (default: %(default)g)")
+    #PHASE TWO RUN LENGTH IN SAMPLES, FOR THE JOINT TREE
+    p.add_argument("--phase-two-samples", type=int, default=1400, metavar="N",
+                   help="how many samples one phase-two run of the joint tree draws before "
+                        "giving up, in place of --phase-two-solve-seconds; also what a "
+                        "detour's traverse leg gets per run. The 240 s it replaces at the "
+                        "same median rate as --phase-one-samples. 0 times runs by "
+                        "--phase-two-solve-seconds instead (default: %(default)s)")
     #CARTESIAN TREE: WHEN ONE GUN OPENING IS ABANDONED
     p.add_argument("--cartesian-solve-seconds", "--cartesian-seconds", type=float,
                    default=120.0, metavar="SECONDS", dest="cartesian_solve_seconds",
@@ -256,7 +276,22 @@ def build_parser() -> argparse.ArgumentParser:
                         "route, so it searches strictly less than phase two does -- but "
                         "it concentrates the search into the corridor beside the panel, "
                         "which is where uniform joint sampling spends everything and "
-                        "finds nothing. 0 turns the tree off (default: %(default)g)")
+                        "finds nothing. Under --cartesian-solve-samples, which is the "
+                        "default, that limit and not this one abandons an opening, though "
+                        "this still has to be above 0 for the tree to run. 0 turns the "
+                        "tree off (default: %(default)g)")
+    #CARTESIAN TREE: WHEN ONE GUN OPENING IS ABANDONED, IN SAMPLES
+    p.add_argument("--cartesian-solve-samples", type=int, default=70, metavar="N",
+                   help="how many samples the Cartesian tree draws at one gun opening, over "
+                        "every seed it restarts from, before giving that opening up as "
+                        "having no route -- in place of --cartesian-solve-seconds, so an "
+                        "opening given up has had the same attempt on any machine and "
+                        "under any load; only --segment-minutes bounds its time. The "
+                        "search after an opening's first route is still timed, by "
+                        "--cartesian-process-seconds. The default is the median rate "
+                        "measured on 2026-11-30 (0.56 samples a second) times the 120 s it "
+                        "replaces. 0 abandons openings by --cartesian-solve-seconds "
+                        "instead (default: %(default)s)")
     #CARTESIAN TREE: HOW LONG ONE OPENING IS WORKED ONCE IT HAS A ROUTE
     p.add_argument("--cartesian-process-seconds", type=float, default=40.0,
                    metavar="SECONDS",
@@ -1578,9 +1613,12 @@ def _run(args: argparse.Namespace, directory: str) -> int:
         cell, man,
         ompl=OmplBudget(phase_one_runs=args.phase_one_runs,
                         phase_one_seconds=args.phase_one_solve_seconds,
+                        phase_one_samples=max(args.phase_one_samples, 0),
                         phase_two_max_runs=args.phase_two_max_runs,
-                        phase_two_seconds=args.phase_two_solve_seconds),
+                        phase_two_seconds=args.phase_two_solve_seconds,
+                        phase_two_samples=max(args.phase_two_samples, 0)),
         cartesian=CartesianBudget(seconds=args.cartesian_solve_seconds,
+                                  samples=max(args.cartesian_solve_samples, 0),
                                   process_seconds=args.cartesian_process_seconds,
                                   gun_openings=args.cartesian_gun_openings,
                                   extend_mm=args.cartesian_extend_mm,
