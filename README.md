@@ -790,8 +790,8 @@ where the two extractions have no other solver — and they fail in different pl
 opening got furthest, and whether a traverse failed where the extractions had no trouble,
 are questions about the
 set rather than about any one search, so the viewer lists them all and filters per search,
-each in its own colour, with the biggest shown on opening. `--treeview-searches` bounds how
-many are held; it is a memory limit, since a kept search's nodes stay alive until the
+each in its own colour, with the biggest shown on opening. `--treeview-searches` can bound
+how many are held, and by default does not; it is a memory limit, since a kept search's nodes stay alive until the
 segment ends and every segment pays that whether or not it fails. Past it the smallest kept
 search makes way for a bigger one, so what is lost is the searches that died early — the
 file says how many were dropped, and raising the limit is how to see them.
@@ -1837,7 +1837,7 @@ A selection; `python main.py --help` lists every flag with its current default.
 | `--retune-gun-openings` | 4 | openings each found leg is re-priced at once it is reduced and before it is refined, validated along the whole leg and never re-planned. 0 leaves it at the opening it was found at |
 | `--treeview` | on | write a failed segment's search into the study directory as a page that can be opened and looked at |
 | `--treeview-all` | off | write that page for every segment, successful ones included, keeping every tree search it made. Written when the segment's search ends, before shortcut and polish |
-| `--treeview-searches` | 12, or 0 with `--treeview-all` | how many of a segment's tree searches the view keeps, all of them filterable separately in the viewer. A memory limit; past it the smallest kept search makes way, except that the last search of a kind is never evicted, so the Cartesian tree and the joint tree are both always in the file. 0 keeps every one |
+| `--treeview-searches` | 0 | how many of a segment's tree searches the view keeps, all of them filterable separately in the viewer. A memory limit; past it the smallest kept search makes way, except that the last search of a kind is never evicted, so the Cartesian tree and the joint tree are both always in the file. 0 keeps every one |
 | `--treeview-max-poses` | 1500 | how many nodes get the robot's pose baked in, those being most of the file's size. A total over every tree in the file, split between them by node count |
 | `--fallback-poses` | 2 | how many of a transit's two ends get a fallback pose of their own, the detour being `w1 -> f1 -> f2 -> w2`. 2 is every pose there is; 0 looks for none, so a transit with no direct route fails rather than detouring |
 | `--fallback-distance-mm` | 100 | room a fallback pose must leave around the robot and gun |

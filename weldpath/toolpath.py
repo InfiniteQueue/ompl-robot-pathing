@@ -290,7 +290,7 @@ class ToolpathPlanner:
                  opening_resolution_mm: float = 1.0,
                  export_dir: str | None = None,
                  treeview: bool = True, treeview_max_poses: int = 1500,
-                 treeview_searches: int = 12, treeview_all: bool = False,
+                 treeview_searches: int = 0, treeview_all: bool = False,
                  stand_off: bool = True,
                  recut_hulls: bool = True, recut_attempts: int = 3,
                  recut_floor_mm: float = 2.0,
