@@ -150,6 +150,16 @@ class JointBudget:
     uniform samples pull the tree.  A stretch changes how fast the tree moves towards its
     samples, not where they are, so it does not move that shell.
 
+    ``direction_share`` is the share of random samples drawn by direction instead of by
+    position: a direction uniform over the joint-space sphere, then a distance uniform
+    along it from the growing tree's root to the edge of the sampling box, so nothing is
+    clipped and the direction is exactly the one drawn -- see :func:`_sample_direction`.
+    Uniform positions seen from a root near the edge of the box mostly lie towards its
+    middle.  These do not, at the price of reaching less far into the large parts of the
+    box.  They are uniform as seen from the root only, not from the nodes grown since, and
+    ``j2_bias`` is not applied to them.  0 is off, and draws nothing extra, so a seed
+    replays as it did before.
+
     ``min_step_rad`` is for a tree rooted somewhere tight.  An extend is checked in
     stations one ``max_step`` apart and keeps the stations that cleared, but a station is
     the smallest move the tree can make, and when the very first one collides there is
@@ -190,6 +200,7 @@ class JointBudget:
     margin_rad: float | None = None  # confine sampling to the endpoints' box, inflated
     weights: tuple | None = None    # per-joint scaling before the metric; None is unit
     j2_bias: float = 2.0            # joint 2's share of an extend, stretched; 1 is none
+    direction_share: float = 0.0    # share of samples drawn by direction from the root
     min_step_rad: float = float(np.radians(3.0) / 8)  # retried first stations halve to this
     candidates: int = 3             # nodes one sample may grow from, the nearest first
     candidate_spacing_rad: float = 0.2  # how far apart in the metric those nodes must be
@@ -427,6 +438,22 @@ def _box(cell: Cell, qa: np.ndarray, qb: np.ndarray,
     return lo, hi
 
 
+def _sample_direction(rng: np.random.Generator, root: np.ndarray, lo: np.ndarray,
+                      hi: np.ndarray) -> np.ndarray:
+    """A configuration in a uniformly random direction from ``root``, inside the box.
+
+    The distance is uniform between the root and wherever that direction leaves the box.
+    It draws the same amount whatever the root and the box are.
+    """
+    u = rng.normal(size=len(root))
+    share = rng.uniform()
+    u /= max(float(np.linalg.norm(u)), 1e-12)
+    wall = np.where(u > 0.0, hi, lo)
+    moving = np.abs(u) > 1e-12
+    reach = float(np.min((wall[moving] - root[moving]) / u[moving])) if moving.any() else 0.0
+    return np.clip(root + u * (max(reach, 0.0) * share), lo, hi)
+
+
 # Joint 2 in the cell's joint order, counted from 0 as ``cell.STOP_BAND_JOINT`` is.
 BIAS_JOINT = 1
 
@@ -504,7 +531,16 @@ def plan_joint(cell: Cell, qa: np.ndarray, qb: np.ndarray, *,
     while iters < budget.max_iters and time.perf_counter() < deadline:
         iters += 1
         aimed = rng.uniform() < budget.goal_bias
-        drawn = b.nodes[0].q if aimed else _sample(rng, cell, qa, qb, budget)
+        # The second draw is only made where the setting is on, and which tree is growing
+        # alternates whatever the geometry says, so a seed still replays its samples.
+        directed = (not aimed and budget.direction_share > 0.0
+                    and rng.uniform() < budget.direction_share)
+        if aimed:
+            drawn = b.nodes[0].q
+        elif directed:
+            drawn = _sample_direction(rng, a.nodes[0].q, *box)
+        else:
+            drawn = _sample(rng, cell, qa, qb, budget)
 
         # The nearest node first, then -- while what was grown is less than one full
         # station -- other nodes near the sample: see ``JointBudget.candidates``.
@@ -517,7 +553,7 @@ def plan_joint(cell: Cell, qa: np.ndarray, qb: np.ndarray, *,
                 break
             tried.append(i)
             target = drawn
-            if not aimed:
+            if not aimed and not directed:
                 # Each node is chosen for the sample as drawn; only the direction the
                 # extend sets off in is changed.  No draw depends on it, so a seed still
                 # replays the same sample sequence -- what each iteration aimed at is the

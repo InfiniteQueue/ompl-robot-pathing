@@ -459,6 +459,17 @@ def build_parser() -> argparse.ArgumentParser:
                         "did not widen how far from the robot the tree's nodes sit, which "
                         "joint 3 sets far more than joint 2. 1 is the unbiased search "
                         "(default: %(default)g)")
+    #JOINT TREE: SHARE OF SAMPLES DRAWN BY DIRECTION RATHER THAN POSITION
+    p.add_argument("--joint-tree-direction-share", type=float, default=0.0, metavar="X",
+                   help="share of the joint tree's random samples, 0 to 1, drawn as a "
+                        "uniformly random joint-space direction from the growing tree's "
+                        "root, at a uniform distance up to the edge of the sampling box. "
+                        "Uniformly drawn positions seen from a root near a joint limit "
+                        "mostly lie towards the middle of the ranges; these favour no "
+                        "direction, so one pointing outward is asked for far more often "
+                        "and one pointing into the large parts of the box far less. "
+                        "--joint-tree-j2-bias is not applied to them. 0 is off "
+                        "(default: %(default)g)")
     #JOINT TREE: SHORTEN THE FIRST STATION OF AN EXTEND THAT CANNOT TAKE ONE
     p.add_argument("--joint-tree-min-step-deg", type=float, default=0.375, metavar="DEG",
                    help="when the first --check-step-deg station of a joint tree extend "
@@ -1591,6 +1602,8 @@ def _run(args: argparse.Namespace, directory: str) -> int:
                            margin_rad=(args.joint_tree_margin_rad
                                        if args.joint_tree_margin_rad > 0.0 else None),
                            j2_bias=args.joint_tree_j2_bias,
+                           direction_share=min(max(args.joint_tree_direction_share, 0.0),
+                                               1.0),
                            min_step_rad=math.radians(max(args.joint_tree_min_step_deg,
                                                          0.0)),
                            candidates=max(args.joint_tree_candidates, 1),
