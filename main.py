@@ -662,7 +662,18 @@ def build_parser() -> argparse.ArgumentParser:
     #SHORTCUT PASS TIME
     p.add_argument("--shortcut-seconds", type=float, default=60.0, metavar="SECONDS",
                    help="time budget for shortcutting each freespace transit; longer "
-                        "budgets keep shortening with diminishing returns (default: %(default)g)")
+                        "budgets keep shortening with diminishing returns. Bounds the pass "
+                        "only under --shortcut-attempts 0, but 0 here still turns the "
+                        "pass off (default: %(default)g)")
+    #SHORTCUT PASS LENGTH IN ATTEMPTS
+    p.add_argument("--shortcut-attempts", type=int, default=80, metavar="N",
+                   help="how many cuts the shortcutting pass tries on each transit before "
+                        "it stops, in place of --shortcut-seconds, so a route has had the "
+                        "same refinement on any machine and under any load. It still stops "
+                        "early once every span of the route has been tried. The default is "
+                        "the median rate over the study logs on 2026-11-30 (1.33 cuts a "
+                        "second) times the 60 s it replaces. 0 times the pass by "
+                        "--shortcut-seconds instead (default: %(default)s)")
     #DISABLE THE TOOL STAND-OFF TRIALS
     p.add_argument("--no-tip-standoff", dest="tip_standoff", action="store_false",
                    help="skip the pass that tries the finished route again with the gun "
@@ -683,8 +694,18 @@ def build_parser() -> argparse.ArgumentParser:
                         "waypoints, which removes and relocates them under the full "
                         "stop-to-stop time the robot really pays for each one. The "
                         "earlier passes work on a densified path where a waypoint is a "
-                        "sampling artefact rather than a stop; this one does not "
-                        "(default: %(default)g)")
+                        "sampling artefact rather than a stop; this one does not. Bounds "
+                        "the pass only under --polish-attempts 0, but 0 here still turns "
+                        "the pass off (default: %(default)g)")
+    #POLISH PASS LENGTH IN ATTEMPTS
+    p.add_argument("--polish-attempts", type=int, default=130, metavar="N",
+                   help="how many relocations the polish pass draws on each transit before "
+                        "it stops, in place of --polish-seconds, so a route has had the "
+                        "same refinement on any machine and under any load. "
+                        "--polish-min-attempts still holds where it is the larger. The "
+                        "default is the median rate over the study logs on 2026-11-30 "
+                        "(0.54 relocations a second) times the 240 s it replaces. 0 times "
+                        "the pass by --polish-seconds instead (default: %(default)s)")
     #POLISH PASS MINIMUM ATTEMPTS
     p.add_argument("--polish-min-attempts", type=int, default=20, metavar="N",
                    help="fewest relocation attempts the polish pass must make on a "
@@ -1664,7 +1685,9 @@ def _run(args: argparse.Namespace, directory: str) -> int:
         treeview_all=args.treeview_all,
         relocate=Relocation(min_attempts=args.polish_min_attempts,
                             min_mm=args.relocate_min_mm, max_mm=args.relocate_max_mm,
-                            exponent=args.relocate_exponent),
+                            exponent=args.relocate_exponent,
+                            shortcut_attempts=max(args.shortcut_attempts, 0),
+                            polish_attempts=max(args.polish_attempts, 0)),
         segment_length=args.segment_length_rad,
         continuous_check=args.ompl_continuous_check,
         check_step_deg=args.check_step_deg,

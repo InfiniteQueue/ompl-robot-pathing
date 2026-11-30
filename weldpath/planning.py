@@ -824,11 +824,32 @@ class Relocation:
     nudge and a 150 mm shove are equally likely.  Above 1 it crowds towards ``min``, which
     is what a route already near its answer wants: most attempts then probe around the
     point instead of throwing it across the cell.  Below 1 it crowds towards ``max``.
+
+    ``shortcut_attempts`` and ``polish_attempts`` are how many attempts each refinement
+    pass makes before it stops -- cuts tried for ``shortcut``, relocations drawn for
+    ``polish`` -- in place of their seconds, so a route has had the same refinement on any
+    machine and under any load.  Carried here for the reason the rest is: this object
+    already reaches every refinement.  The seconds still decide whether a pass runs at
+    all, since 0 there is ``--no-shortcut`` or a leg whose refinement is deferred, not a
+    short budget.  The defaults are the median rate measured over the study logs on
+    2026-11-30 -- 1.33 cuts a second over 23 shortcut passes, 0.54 relocations a second
+    over 21 polish passes -- times the 60 s and 240 s they replace.  0 times that pass by
+    its seconds instead.
     """
     min_mm: float = 5.0
     max_mm: float = 150.0
     exponent: float = 1.0
     min_attempts: int = 20          # polish is the only pass that relocates
+    shortcut_attempts: int = 80     # cuts tried before shortcut stops; 0 times it instead
+    polish_attempts: int = 130      # relocations drawn before polish stops; 0 times it
+
+    def limits_note(self, shortcut_seconds: float, polish_seconds: float) -> str:
+        """``"80 attempts shortcutting then 130 attempts polishing"``, or the seconds."""
+        def one(attempts: int, seconds: float) -> str:
+            return f"{attempts} attempts" if attempts > 0 else f"{seconds:g}s"
+
+        return (f"{one(self.shortcut_attempts, shortcut_seconds)} shortcutting then "
+                f"{one(self.polish_attempts, polish_seconds)} polishing")
 
     def draw(self, scale: float) -> tuple[float, float, float]:
         """``(low, span, exponent)`` in scene units, ready for the sampling loop."""
@@ -888,6 +909,8 @@ def polish(model: "MotionModel", path: list[np.ndarray], *, time_budget: float =
     relocate = relocate or Relocation()
     low, span, exponent = relocate.draw(cell.man.scale)
     floor = max(0, int(relocate.min_attempts))
+    # Attempts in place of the clock where set; the floor still holds if it is the larger.
+    limit = max(0, int(relocate.polish_attempts))
     flat = abs(exponent - 1.0) < 1e-9
     pts = [np.asarray(p, dtype=float).copy() for p in path]
     fac = [model.penalty_factor(p) for p in pts]
@@ -909,6 +932,8 @@ def polish(model: "MotionModel", path: list[np.ndarray], *, time_budget: float =
 
     def unfinished() -> bool:
         """Whether the pass may keep working: the floor outranks the clock."""
+        if limit > 0:
+            return tried < max(limit, floor)
         return tried < floor or time.time() < deadline
 
     def drop_sweep() -> None:
@@ -916,7 +941,9 @@ def polish(model: "MotionModel", path: list[np.ndarray], *, time_budget: float =
         k = 1
         # Under the same rule as the sampling loop, so that a relocation accepted past
         # the deadline still gets the removal sweep the pass promises follows every one.
-        while k < len(pts) - 1 and unfinished():
+        # Counting attempts, every sweep runs to the end: it is bounded by the points, and
+        # the attempt that earned it has already been counted.
+        while k < len(pts) - 1 and (limit > 0 or unfinished()):
             triple = (pts[k - 1].tobytes(), pts[k].tobytes(), pts[k + 1].tobytes())
             if triple in keeps:
                 k += 1
@@ -991,7 +1018,7 @@ def polish(model: "MotionModel", path: list[np.ndarray], *, time_budget: float =
         gain = 100.0 * (1.0 - after / before) if before > 0 else 0.0
         over = time.time() - deadline
         held = (f", held past its {time_budget:g}s budget by {over:.1f}s to reach the "
-                f"{floor}-attempt floor" if over > 0.05 and floor else "")
+                f"{floor}-attempt floor" if over > 0.05 and floor and not limit else "")
         # ``dropped`` counts waypoints and ``moved`` counts moves, so one noun cannot
         # carry both: a point is deleted once and gone, while the index to relocate is
         # drawn afresh every attempt and the same point is improved again and again.
@@ -1001,7 +1028,8 @@ def polish(model: "MotionModel", path: list[np.ndarray], *, time_budget: float =
         log(f"      polish: dropped {dropped} waypoints and kept {moved} "
             f"relocations from {tried} attempts, penalised time "
             f"{before:.2f} -> {after:.2f} s "
-            f"({gain:.0f}% better), {len(pts)} points{_last_gain(progress)}{held}")
+            f"({gain:.0f}% better), {len(pts)} points{_last_gain(progress)}{held}"
+            + (f", {time.time() - started:.1f}s" if limit else ""))
     return pts
 
 
@@ -1383,14 +1411,15 @@ def _refine(model: "MotionModel", path: list[np.ndarray], *, shortcut_seconds: f
         log(f"      leaving {len(path)} points unrefined for now: no budget at this "
             f"stage, and the route may yet be discarded")
     else:
-        log(f"      refining {len(path)} points: up to {shortcut_seconds:g}s shortcutting "
-            f"then {polish_seconds:g}s polishing")
+        log(f"      refining {len(path)} points: up to "
+            f"{(relocate or Relocation()).limits_note(shortcut_seconds, polish_seconds)}")
     # ``seed`` is what makes a second attempt at the same leg a different attempt.  Both
     # passes here draw -- shortcut picks the stretch to cut, polish the waypoint to move --
     # and both default to a fixed generator, so without this a repeat would walk the same
     # draws to the same answer and the caller would be ranking a route against itself.
     # 0 is what each pass uses on its own, so a single attempt is what it always was.
     improved = shortcut(model, path, time_budget=shortcut_seconds, anchors=anchors,
+                        attempts=(relocate or Relocation()).shortcut_attempts,
                         rng=np.random.default_rng(seed), log=log)
     stagetrace.stage("shortcut", model, improved)
     reduced = simplify(model, improved, log=log)
@@ -1586,6 +1615,7 @@ def _densify_marked(cell: Cell, path: list[np.ndarray], step: float,
 def shortcut(model: "MotionModel", path: list[np.ndarray], *, time_budget: float = 2.0,
              rng: np.random.Generator | None = None,
              anchors: list[int] | None = None,
+             attempts: int = 0,
              log=None) -> list[np.ndarray]:
     """Reshape a path to take less time, penalised for running close to the parts.
 
@@ -1630,8 +1660,9 @@ def shortcut(model: "MotionModel", path: list[np.ndarray], *, time_budget: float
     unset, the points handed in are taken to be the waypoints, which is what they are when
     nobody has densified yet.
 
-    Work is bounded by ``time_budget`` seconds; the result is always collision free, since
-    every replacement is checked before it is kept.
+    Work is bounded by ``attempts`` cuts tried where that is above zero, and otherwise by
+    ``time_budget`` seconds, which also decides whether the pass runs at all; the result
+    is always collision free, since every replacement is checked before it is kept.
     """
     if len(path) < 3 or time_budget <= 0:
         return [np.asarray(p, dtype=float).copy() for p in path]
@@ -1692,7 +1723,7 @@ def shortcut(model: "MotionModel", path: list[np.ndarray], *, time_budget: float
     progress: list[tuple[int, float, float]] = []
     exhausted = False
 
-    while time.time() < deadline and len(dense) > 2:
+    while (tried < attempts if attempts > 0 else time.time() < deadline) and len(dense) > 2:
         # Half the attempts are aimed at a stop-band crossing while there is one to aim
         # at, and the aim quietly stops costing anything once there is not -- ``_band_span``
         # then finds nothing and the draw is the uniform one again.  Half rather than all
@@ -1726,8 +1757,11 @@ def shortcut(model: "MotionModel", path: list[np.ndarray], *, time_budget: float
         log(f"      shortcut: {cuts} cuts kept from {tried} attempts, "
             f"{detail} {before:.2f} -> {after:.2f} s ({gain:.0f}% better)"
             + _last_gain(progress)
-            + (f"; stopped {spent:.1f}s into its {time_budget:g}s, every span of the "
-               f"route having been tried since the last cut" if exhausted else ""))
+            + (f"; stopped {spent:.1f}s into its "
+               + (f"{attempts} attempts" if attempts > 0 else f"{time_budget:g}s")
+               + ", every span of the route having been tried since the last cut"
+               if exhausted else "")
+            + (f", {spent:.1f}s" if attempts > 0 and not exhausted else ""))
     return dense
 
 
@@ -4693,10 +4727,11 @@ def _finish(cell: Cell, path: list[np.ndarray], *, zone: "LinearZone | None",
     # sampled and the profile-aware fill is the only fill.
     model = MotionModel(cell, max_step=check_step, zone=zone)
     dense, anchors = _densify_marked(cell, path, check_step, model=model)
-    stagetrace.route(f"planned route, refinement budgets shortcut {shortcut_seconds:g} s, "
-                     f"polish {polish_seconds:g} s"
-                     + ("" if shortcut_seconds > 0 or polish_seconds > 0 else
-                        " (unrefined for now: may be refined again later or discarded)"))
+    refining = shortcut_seconds > 0 or polish_seconds > 0
+    stagetrace.route("planned route, refinement budgets "
+                     + ((relocate or Relocation()).limits_note(shortcut_seconds, polish_seconds)
+                        if refining else
+                        "none (unrefined for now: may be refined again later or discarded)"))
     stagetrace.note(_trace_zone(zone))
     stagetrace.stage("solver", model, path, sources=range(len(path)))
     stagetrace.stage("densify", model, dense, sources=anchors)

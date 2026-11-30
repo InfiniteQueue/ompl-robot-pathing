@@ -1084,8 +1084,7 @@ class ToolpathPlanner:
         self.log(f"refining {len(pending)} segment"
                  f"{'' if len(pending) == 1 else 's'}: {len(jobs)} job"
                  f"{'' if len(jobs) == 1 else 's'} of up to "
-                 f"{self.shortcut_seconds:g}s shortcutting and "
-                 f"{self.polish_seconds:g}s polishing"
+                 f"{self.relocate.limits_note(self.shortcut_seconds, self.polish_seconds)}"
                  + (f", {threads} at once" if threads > 1 else ""))
         # **Every job gets its own cell, and it is cloned here, under that segment's own
         # margins.**  A segment is planned inside ``_clearance_for``, which sets the

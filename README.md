@@ -1845,9 +1845,11 @@ A selection; `python main.py --help` lists every flag with its current default.
 | `--fallback-poses` | 2 | how many of a transit's two ends get a fallback pose of their own, the detour being `w1 -> f1 -> f2 -> w2`. 2 is every pose there is; 0 looks for none, so a transit with no direct route fails rather than detouring |
 | `--fallback-distance-mm` | 100 | room a fallback pose must leave around the robot and gun |
 | `--no-shortcut` | off | skip shortcutting and polishing |
-| `--shortcut-seconds` | 60 | time budget for shortcutting each transit |
+| `--shortcut-seconds` | 60 | time budget for shortcutting each transit. Bounds the pass only under `--shortcut-attempts 0`; 0 still turns it off |
+| `--shortcut-attempts` | 80 | cuts tried per transit before shortcutting stops, so a route gets the same refinement on any machine. About 60 s at the median rate measured on 2026-11-30. 0 uses the seconds |
 | `--no-tip-standoff` | off | skip the trials that open the gun wider and back the tool off before the route is polished |
-| `--polish-seconds` | 240 | time budget for the final pass over the emitted waypoints |
+| `--polish-seconds` | 240 | time budget for the final pass over the emitted waypoints. Bounds the pass only under `--polish-attempts 0`; 0 still turns it off |
+| `--polish-attempts` | 130 | relocations drawn per transit before polishing stops; `--polish-min-attempts` still holds where larger. About 240 s at the median rate measured on 2026-11-30. 0 uses the seconds |
 | `--no-near-panel-linear` | off | every transit move `PTP`; also disables the Cartesian tree |
 | `--near-panel-mm` | 50 | clearance at or under which a waypoint is in the band, which is what proposes every `LIN` move |
 | `--linear-introduce-mm` | 120 | clearance above which the passes may not introduce `LIN` motion that was not already there; 0 for no limit |
