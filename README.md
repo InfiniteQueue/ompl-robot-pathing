@@ -291,20 +291,6 @@ the same figure a weld is placed against. Once every locator is placed, each fle
 is checked against the earned margin. A via that falls short of it is placed again against
 that margin, and the run logs it.
 
-### Feeding a path back in
-
-A path this program wrote, read back through the study, carries each weld's stand-off as
-an ordinary via beside the weld. The run removes these before planning, and logs each one
-it removes: the stand-off is planned again on the same pose from `--weld-shift-mm`, and as
-a via it would be placed against `--obstacle-clearance-mm`, which a stand-off is not held to
-and usually cannot meet. A via is removed when all of these hold:
-
-* it is next to a weld in the tour
-* it has the weld's orientation, to within 0.5°
-* it lies on the line from the weld to its full `--weld-shift-mm` stand-off, to within 0.5 mm
-
-The first and last locators are never removed. `--keep-stand-off-vias` turns this off.
-
 ## Choosing a joint solution for a locator
 
 A TCP pose does not determine the arm configuration, and picking badly is expensive. Two
@@ -1938,7 +1924,6 @@ A selection; `python main.py --help` lists every flag with its current default.
 | `--earned-weld-clearance` | on | plan each transit at the tightest clearance its own weld poses actually have rather than at `--weld-clearance-mm` flat, clamped into `[--weld-clearance-mm, --obstacle-clearance-mm]`. This is the only margin in force: the planners are handed it and nothing in Python refuses a state they were told was legal. Measured over ten studies, 37 weld placements read 4.3–5.6 mm at the 5 mm shift; a weld with nothing to spare earns nothing, and an opening at which the pose reads through the part is skipped |
 | `--weld-clearance-slack-mm` | 1 | how far under that reading the earned margin sits, so the leg's own endpoints are clear of it rather than exactly on it |
 | `--weld-shift-mm` | −5 | shift weld locators along their own z before planning |
-| `--keep-stand-off-vias` | off | plan a via sitting on a neighbouring weld's stand-off rather than removing it |
 | `--no-weld-shift-search` | off | fail a blocked shifted weld rather than search shorter stand-offs |
 | `--weld-shift-scan-mm` | 0.5 | first scan spacing of that search; halved while nothing is clear |
 | `--weld-shift-resolution-mm` | 0.05 | finest spacing the search refines to |
