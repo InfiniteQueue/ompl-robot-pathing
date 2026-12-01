@@ -350,9 +350,10 @@ def flexible_locators(man: Manifest) -> tuple[set[str], list[tuple[str, str]]]:
 
     A flexible locator is a via the study has marked ``is_flexible``.  The path search
     still runs from each locator to the next, so a flexible one is placed and searched to
-    exactly as any other.  What changes is the refinement: it runs from one fixed locator
-    to the next, through any flexible ones between them, which it may move but never
-    delete.
+    as any other is -- but against the margin of a transit between the fixed locators
+    either side, which is what it is a waypoint of.  The refinement runs from one fixed
+    locator to the next, through any flexible ones between them, which it may move but
+    never delete.
 
     Three kinds of locator are fixed whatever they declare.  A weld, because its pose is
     process data.  And the first and last, because the tour has to begin and end where the

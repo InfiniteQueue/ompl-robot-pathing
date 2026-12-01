@@ -63,6 +63,21 @@ def _took(seconds: float) -> str:
     return f"{seconds:.1f}s ({seconds / 60:.1f} min)"
 
 
+def _fixed_neighbours(locators: list[Locator], flexible: set[str]
+                      ) -> tuple[dict[str, Locator], dict[str, Locator]]:
+    """The nearest fixed locator before and after each flexible one, by name."""
+    before: dict[str, Locator] = {}
+    after: dict[str, Locator] = {}
+    for order, out in ((locators, before), (locators[::-1], after)):
+        fixed = None
+        for loc in order:
+            if loc.name in flexible:
+                out[loc.name] = fixed
+            else:
+                fixed = loc
+    return before, after
+
+
 @dataclass(frozen=True)
 class _Blocked:
     """A locator a hull refused: which pair, which hull on each side, how deep, where.
@@ -70,6 +85,9 @@ class _Blocked:
     ``distance`` and ``q`` are in environment units, as the cell reports them.  The pose is
     the one the diagnosis measured, which is a solution taken without the collision check:
     the collision-free solve returned nothing, so there is no better pose to name.
+
+    ``clearance`` is the obstacle clearance the locator was being placed against, read
+    while it was in force: a weld's, a flexible via's group's, or the cell's own.
     """
     locator: str
     opening: float
@@ -77,6 +95,7 @@ class _Blocked:
     hulls: tuple[int, int]
     distance: float
     q: np.ndarray
+    clearance: float
 
 
 @dataclass
@@ -441,6 +460,11 @@ class ToolpathPlanner:
         self.openings: dict[str, float] = {}
         # Vias the refinement may move but not delete; see manifest.flexible_locators.
         self.flexible, self._flexible_ignored = flexible_locators(man)
+        # The fixed locator either side of each flexible via, which the margins it is
+        # placed, searched and refined to are read from -- see _span_clearance.  Never
+        # missing for a flexible via: the first and last locators are always fixed.
+        self._fixed_before, self._fixed_after = _fixed_neighbours(man.locators,
+                                                                  self.flexible)
         # How far each flexible via ended up from where it was placed, in mm and degrees,
         # filled in by _refine_pending for the ones that moved.
         self.flexible_moves: dict[str, tuple[float, float]] = {}
@@ -486,7 +510,31 @@ class ToolpathPlanner:
             return self.fallback.pair(qa, qb, a.pose_world, b.pose_world)
         return find
 
-    def _clearance_for(self, *locators: Locator, anchors: dict | None = None):
+    def _span_clearance(self, a: Locator, b: Locator, anchors: dict | None = None,
+                        quiet: bool = False):
+        """Clearance context for the stretch from ``a`` to ``b``, read off its fixed ends.
+
+        A flexible via is not an end of anything: it is a hint about where a transit
+        between two fixed locators should go, and the refinement treats it as one.  So
+        everything that touches one -- placing it, searching a segment to or from it,
+        refining its group -- works to the margin of a transit between the fixed locators
+        either side, :meth:`_clearance_for` of those.  ``a`` and ``b`` stand for
+        themselves where they are fixed, so with no flexible vias this is exactly
+        :meth:`_clearance_for` of the two.
+
+        **Why it matters.**  A path this program wrote, read back with its vias marked
+        flexible, has vias that were only ever held to the weld's earned margin, on the
+        transit to or from a weld.  Judged as vias, against the cell's own
+        ``--obstacle-clearance-mm``, they refused to place and failed both segments beside
+        them; and a segment searched to the cell's figure could not end on one, nor be
+        refined in a group that works to another.
+        """
+        start = self._fixed_before.get(a.name, a)
+        end = self._fixed_after.get(b.name, b)
+        return self._clearance_for(start, end, anchors=anchors, quiet=quiet)
+
+    def _clearance_for(self, *locators: Locator, anchors: dict | None = None,
+                       quiet: bool = False):
         """Clearance context for work that touches these locators.
 
         A move with a weld at either end is governed by the weld clearance: the gun has to
@@ -517,9 +565,9 @@ class ToolpathPlanner:
         if anchors is None:
             return self.cell.clearance(self.weld_clearance)
         return self.cell.clearance(
-            self._earned_weld_clearance(locators, welds, anchors))
+            self._earned_weld_clearance(locators, welds, anchors, quiet=quiet))
 
-    def _earned_weld_clearance(self, locators, welds, anchors) -> float:
+    def _earned_weld_clearance(self, locators, welds, anchors, quiet: bool = False) -> float:
         """The margin this leg's own weld poses have earned, in scene units.
 
         ``--weld-shift-mm`` backs every weld locator off its panel before planning and the
@@ -609,7 +657,7 @@ class ToolpathPlanner:
             return flat
         earned = (worst - self.weld_clearance_slack_mm) * self.man.scale
         margin = min(ceiling, max(flat, earned))
-        if margin > flat:
+        if margin > flat and not quiet:
             # Only the openings that contributed a reading, the others having been
             # skipped as penetrations -- naming one the leg cannot be flown at would
             # misreport where the figure came from.
@@ -715,7 +763,8 @@ class ToolpathPlanner:
         # the one place the blocking pair, the hull within each link and the pose are all
         # in hand at the same time.
         self.blocks.append(_Blocked(loc.name, float(opening), (a, b), hit.hulls,
-                                    float(worst), np.array(q, dtype=float)))
+                                    float(worst), np.array(q, dtype=float),
+                                    float(self.cell.obstacle_clearance)))
         more = f" (+{len(hits) - 1} more)" if len(hits) > 1 else ""
         # Where the contact sits, said in the frame the reader is looking at: the TCP's
         # own axes are the ones the approach and the lead-in are defined along, so "40 mm
@@ -747,15 +796,23 @@ class ToolpathPlanner:
             self.log(f"      could not write the blocking geometry: "
                      f"{type(exc).__name__}: {exc}")
 
-    def _solve_locator(self, loc: Locator, seed: np.ndarray) -> tuple[np.ndarray, float]:
-        """Joint solution for a locator, plus the gun opening it was reached at."""
+    def _solve_locator(self, loc: Locator, seed: np.ndarray,
+                       anchors: dict | None = None) -> tuple[np.ndarray, float]:
+        """Joint solution for a locator, plus the gun opening it was reached at.
+
+        Placed against :meth:`_span_clearance` of the locator alone: its own margin where
+        it is fixed, and its group's where it is a flexible via.  ``anchors`` are the
+        states placed so far, which a flexible via between welds earns its margin from;
+        without them it gets the weld rule's declared figure, as a weld itself does.
+        """
         problems = []
         # Snapshot: an inner stand-off sweep replaces ``pose_world`` on success, and the
         # opening search has to start from the stand-off the study asked for rather than
         # from wherever a failed attempt left the pose.
         full_shift = np.array(loc.pose_world, dtype=float)
         for opening in self._locator_openings(loc):
-            with self._clearance_for(loc), self.cell.gun_opening(opening):
+            with self._span_clearance(loc, loc, anchors, quiet=True), \
+                    self.cell.gun_opening(opening):
                 q = self.cell.solve_pose(loc.pose_world, [seed, self.start_q],
                                          avoid_stop_band=True)
                 searched = ""
@@ -786,7 +843,7 @@ class ToolpathPlanner:
         if (loc.is_weld and self.opening_search and self.cell.gun_joint_name
                 and self.man.gun_opening_max > 0.0):
             loc.pose_world = np.array(full_shift, dtype=float)
-            with self._clearance_for(loc):
+            with self._span_clearance(loc, loc, anchors, quiet=True):
                 q, opening, note = self._search_opening(loc, seed)
                 if q is not None:
                     self._report_clearance(loc, q, opening, placed=True)
@@ -997,7 +1054,8 @@ class ToolpathPlanner:
         if self.flexible:
             names = [loc.name for loc in locators if loc.name in self.flexible]
             self.log(f"  {len(names)} flexible via{'' if len(names) == 1 else 's'}, "
-                     f"searched to as placed and then free to move in the refinement: "
+                     f"placed and searched to under the margin of the fixed locators either "
+                     f"side, then free to move in the refinement: "
                      + ", ".join(names))
 
         anchors = self._place_locators()
@@ -1031,7 +1089,7 @@ class ToolpathPlanner:
                     raise PlanningError(f"no reachable joint solution for '{a.name}'")
                 if b.name not in anchors:
                     raise PlanningError(f"no reachable joint solution for '{b.name}'")
-                with self._clearance_for(a, b, anchors=anchors):
+                with self._span_clearance(a, b, anchors):
                     pending[len(segments)] = self._plan_pair(
                         a, b, anchors, deadline, final=index == len(pairs) - 1)
                 spent = deadline.spent
@@ -1190,8 +1248,13 @@ class ToolpathPlanner:
                     self._report_move(p.a, p.qa, legs)
 
     def _group_clearance(self, ps: list["_Pending"], anchors):
-        """The clearance context a group is refined and assembled in: its fixed ends'."""
-        return self._clearance_for(ps[0].a, ps[-1].b, anchors=anchors)
+        """The clearance context a group is refined and assembled in: its fixed ends'.
+
+        Through :meth:`_span_clearance`, because a group that a failed segment cut short
+        can begin or end on a flexible via, and is still refined to the margin its
+        segments were searched to.
+        """
+        return self._span_clearance(ps[0].a, ps[-1].b, anchors)
 
     def _refine_groups(self, segments: list[Segment], pending: dict) -> list[list[int]]:
         """Indices of the segments refined together, in order.
@@ -1321,22 +1384,53 @@ class ToolpathPlanner:
                 seed = anchors[loc.name]
             except PlanningError as exc:
                 self.log(f"  ! {exc}")
+        self._settle_flexible(anchors)
         return anchors
 
-    def _required_clearance(self, pair: tuple[str, str], locator: str) -> float:
-        """What the raw geometry has to leave between these two links, at this locator.
+    def _settle_flexible(self, anchors: dict[str, np.ndarray]) -> None:
+        """Hold each placed flexible via to the margin its group has now earned.
 
-        The same two figures the build holds a pair to: the obstacle clearance against the
-        panels and tooling, the self-collision margin between the robot's own links -- and
-        the weld clearance in place of the first where the locator is a weld, a gun that
-        cannot approach the panel it is welding being no use.
+        The placement pass reaches a flexible via before the fixed locator after it, so a
+        group with a weld at either end cannot yet earn its margin from the weld poses
+        and the via is placed against the weld rule's declared figure -- the same figure a
+        weld is itself placed against, and never stricter than the earned one.  With every
+        locator placed, the margin its segments will be searched to is known, and a via
+        that does not meet it is placed again against it, seeded from where it stood.  One
+        that cannot be is dropped, and fails the segments either side as any locator that
+        does not place would.
+        """
+        for loc in self.man.locators:
+            if loc.name not in self.flexible or loc.name not in anchors:
+                continue
+            q = anchors[loc.name]
+            with self._span_clearance(loc, loc, anchors, quiet=True), \
+                    self.cell.gun_opening(self.openings[loc.name]):
+                if not self.cell.in_collision(q):
+                    continue
+                margin = self.cell.obstacle_clearance / self.man.scale
+            self.log(f"    flexible via '{loc.name}' is clear of the weld rule's declared "
+                     f"margin but not the {margin:+.1f} mm its route earns from its weld "
+                     f"poses; placing it again against that")
+            try:
+                anchors[loc.name], self.openings[loc.name] = self._solve_locator(
+                    loc, q, anchors)
+            except PlanningError as exc:
+                del anchors[loc.name]
+                self.log(f"  ! {exc}")
+
+    def _required_clearance(self, block: _Blocked) -> float:
+        """What the raw geometry has to leave between a blocked pair, at its locator.
+
+        The same two figures the build holds a pair to: the self-collision margin between
+        the robot's own links, and against the panels and tooling the obstacle clearance
+        the locator was placed against -- the weld clearance at a weld, a gun that cannot
+        approach the panel it is welding being no use, and a flexible via's group's.  That
+        last is read off the block rather than worked out again here, so this can never
+        hold a pair to a figure the placement was not.
         """
         statics = {s.name for s in self.man.static_objects}
-        if any(name in statics for name in pair):
-            loc = next((l for l in self.man.locators if l.name == locator), None)
-            if self.weld_clearance is not None and loc is not None and loc.is_weld:
-                return self.weld_clearance
-            return self.cell.obstacle_clearance
+        if any(name in statics for name in block.pair):
+            return block.clearance
         return self.cell.margin
 
     def _aim_recut(self, link: str, index: int, targets: dict) -> None:
@@ -1435,7 +1529,7 @@ class ToolpathPlanner:
                 self.log(f"      the raw meshes could not be measured here, so nothing "
                          f"says the hulls are wrong; the pair stands")
                 continue
-            needed = self._required_clearance(b.pair, name)
+            needed = self._required_clearance(b)
             if true_d < needed:
                 self.log(f"      the raw geometry really is {true_d / scale:+.1f} mm "
                          f"apart, short of the {needed / scale:+.1f} mm required, so this "
