@@ -1147,6 +1147,17 @@ def build_parser() -> argparse.ArgumentParser:
                    help="move every weld locator this far along its own z axis before "
                         "planning, backing the tool off a pose authored on the panel "
                         "surface. Negative retreats along -z (default: %(default)g)")
+    #A PATH READ BACK IN CARRIES ITS OWN STAND-OFFS
+    p.add_argument("--keep-stand-off-vias", dest="drop_stand_off_vias",
+                   action="store_false",
+                   help="plan a via that sits on a neighbouring weld's stand-off as a via, "
+                        "rather than removing it. A path this program wrote and the study "
+                        "read back carries each stand-off as a via beside its weld; it is "
+                        "planned again on the same pose anyway, and as a via it is held to "
+                        "--obstacle-clearance-mm, which a stand-off usually cannot meet. "
+                        "Removed only next to a weld, with the weld's orientation, on the "
+                        "line between the weld and its full --weld-shift-mm, within 0.5 mm "
+                        "and 0.5 deg; never the first or last locator")
     #WHEN THE SHIFTED WELD POSE IS BLOCKED
     p.add_argument("--no-weld-shift-search", dest="weld_shift_search", action="store_false",
                    help="fail a weld whose shifted pose is blocked, rather than searching "
@@ -1445,6 +1456,14 @@ def _run(args: argparse.Namespace, directory: str) -> int:
     log(f"loaded manifest: {len(man.locators)} locators, "
         f"{len(man.static_objects)} static objects, units={man.units}")
 
+    if args.drop_stand_off_vias:
+        dropped = manifest_mod.drop_stand_off_vias(man, args.weld_shift_mm)
+        if dropped:
+            log(f"removed {len(dropped)} via{'' if len(dropped) == 1 else 's'} standing on a "
+                f"weld's stand-off, which is planned again from --weld-shift-mm "
+                f"(--keep-stand-off-vias keeps them):")
+            for via, weld, along in dropped:
+                log(f"  '{via}': {along:+.2f} mm along the z of weld '{weld}'")
     moved = manifest_mod.shift_weld_locators(man, args.weld_shift_mm)
     if moved:
         log(f"shifted {moved} weld locators by {args.weld_shift_mm:+g} mm along their "

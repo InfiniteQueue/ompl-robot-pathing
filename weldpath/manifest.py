@@ -277,6 +277,74 @@ def shift_weld_locators(man: Manifest, distance: float) -> int:
     return moved
 
 
+# How far a via may sit from a weld's stand-off line, and turn from the weld's orientation,
+# and still be read as that stand-off.  A path written by this program and read back
+# through the study lands within a few thousandths of a millimetre of it (2 um on Path 1),
+# so these are loose against the round trip and tight against any via placed by hand.
+STAND_OFF_MATCH_MM = 0.5
+STAND_OFF_MATCH_DEG = 0.5
+
+
+def drop_stand_off_vias(man: Manifest, distance: float,
+                        tol_mm: float = STAND_OFF_MATCH_MM,
+                        tol_deg: float = STAND_OFF_MATCH_DEG
+                        ) -> list[tuple[str, str, float]]:
+    """Remove the vias that are a weld's own stand-off, written out by an earlier run.
+
+    Every transit to or from a weld is planned to the weld's stand-off, ``--weld-shift-mm``
+    back along its z axis (or the shorter distance the stand-off search settled on), so a
+    path this program wrote and the study read back carries that pose as an ordinary via
+    beside the weld.  Read in again it is a different thing: a via is placed against the
+    cell's own ``--obstacle-clearance-mm``, the stand-off was only ever held to the weld's
+    margin, and the stand-off usually has less air than the cell's figure asks -- 2.7 mm
+    against 5 on Path 1, where it refused to place and failed both segments beside it.
+    It is also redundant: the run puts a waypoint back on exactly that pose anyway.
+
+    A via is taken for one when it is next to a weld in the tour, has the weld's
+    orientation, and lies on the line from the weld's imported pose to its full stand-off,
+    all to within ``tol_mm`` and ``tol_deg``.  The first and last locators are kept
+    whatever they match, since the tour has to begin and end where the study says.  With
+    no shift there is no stand-off, and nothing is removed.
+
+    Returns ``(via, weld, mm along the weld's z)`` for each one removed.  Call before or
+    after :func:`shift_weld_locators`; the weld is read at its imported pose either way.
+    """
+    if not distance or len(man.locators) < 3:
+        return []
+    cos_tol = float(np.cos(np.deg2rad(tol_deg)))
+    last = len(man.locators) - 1
+    dropped: list[tuple[str, str, float]] = []
+    keep: list[Locator] = []
+    for index, loc in enumerate(man.locators):
+        match = None
+        if not loc.is_weld and 0 < index < last:
+            for other in (man.locators[index - 1], man.locators[index + 1]):
+                if not other.is_weld:
+                    continue
+                weld = np.asarray(other.export_pose, dtype=float)
+                pose = np.asarray(loc.pose_world, dtype=float)
+                # Angle of the relative rotation, from its trace.
+                cos_angle = (np.trace(weld[:3, :3].T @ pose[:3, :3]) - 1.0) / 2.0
+                if cos_angle < cos_tol:
+                    continue
+                offset = pose[:3, 3] - weld[:3, 3]
+                axis = weld[:3, 2]
+                along = float(offset @ axis)
+                off_line = float(np.linalg.norm(offset - along * axis))
+                # Measured towards the shift, so 0 is the weld and |distance| the full
+                # stand-off; anything between is a stand-off the search could have chosen.
+                toward = along if distance > 0 else -along
+                if off_line <= tol_mm and -tol_mm <= toward <= abs(distance) + tol_mm:
+                    match = (loc.name, other.name, along)
+                    break
+        if match is None:
+            keep.append(loc)
+        else:
+            dropped.append(match)
+    man.locators = keep
+    return dropped
+
+
 def flexible_locators(man: Manifest) -> tuple[set[str], list[tuple[str, str]]]:
     """Which locators the refinement may move, and the declarations it is ignoring.
 
