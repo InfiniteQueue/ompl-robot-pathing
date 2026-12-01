@@ -378,7 +378,7 @@ def plan_cartesian(cell: Cell, qa: np.ndarray, qb: np.ndarray, *,
             if cell.segment_collides(cursor, far, max_step=max_step):
                 break
             route = _join(a, cursor_index, b, j, forward)
-            treetrace.offer(label, start, goal, "cartesian")
+            treetrace.offer(label, start, goal, "cartesian", seed=budget.seed)
             if log:
                 log(f"      cartesian tree: joined after {iters} samples, "
                     f"{len(start.nodes) + len(goal.nodes)} nodes, {len(route)} states")
@@ -399,7 +399,7 @@ def plan_cartesian(cell: Cell, qa: np.ndarray, qb: np.ndarray, *,
         # ``met`` -- means the two halves can hold one configuration between them after
         # all, and then the problem is geometry and the clock is worth spending.
         if refused >= budget.branch_refusals and refused == met:
-            treetrace.offer(label, start, goal)
+            treetrace.offer(label, start, goal, "cartesian", seed=budget.seed)
             raise PlanningError(
                 f"cartesian tree: the two halves met at one tool pose {met} times and "
                 f"arrived in a different configuration every time, up to {worst:.3f} rad "
@@ -410,7 +410,7 @@ def plan_cartesian(cell: Cell, qa: np.ndarray, qb: np.ndarray, *,
 
         a, b, forward = b, a, not forward
 
-    treetrace.offer(label, start, goal, "cartesian")
+    treetrace.offer(label, start, goal, "cartesian", seed=budget.seed)
     raise PlanningError(
         f"cartesian tree: no straight-line route after {iters} samples and "
         f"{budget.seconds:g}s ({len(start.nodes)} and {len(goal.nodes)} nodes)"

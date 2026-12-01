@@ -344,6 +344,13 @@ const SOLVES = DATA.solves || [];
  * so an unlabelled search is shown without a kind and not as one. */
 const KIND = { cartesian: 'cartesian tree', joint: 'joint tree' };
 const kindOf = info => (info && info.kind) ? (KIND[info.kind] || info.kind) : '';
+/* The seed, where the file carries one -- older files do not, so this reads as blank
+ * rather than as "seed undefined".  Worth showing beside every search because each
+ * one is deterministic in its seed: two searches reading the same number drew the
+ * same configurations in the same order, whatever their labels say, and the only
+ * thing that can differ between them is where the geometry stopped an extend. */
+const seedOf = info => (info && info.seed !== undefined && info.seed !== null)
+  ? `seed ${info.seed}` : '';
 /* The biggest search is the one shown first.  Every search is in the file and one click
  * away, but a dozen overlapping trees on opening is a picture of nothing. */
 let biggest = 0;
@@ -569,7 +576,13 @@ function buildPanel() {
     const kind = kindOf(info);
     const note = (kind && info.label && info.label.indexOf(kind) >= 0)
       ? info.label : [kind, info.label].filter(Boolean).join(' — ');
-    if (note) group.appendChild(el('div', { class: 'lbl', text: note }));
+    /* Suppressed where the label already says it, for the reason the kind is: a caller
+     * free to name its own searches may well put the seed in the name, and "run 1 at
+     * seed 4 · seed 4" reads as a fault in the viewer rather than as emphasis. */
+    const tag = seedOf(info);
+    const twice = tag && note && note.indexOf(tag) >= 0;
+    if (note || tag) group.appendChild(el('div', { class: 'lbl',
+      text: [note, twice ? '' : tag].filter(Boolean).join(' · ') }));
     for (const s of mine) {
       const input = el('input', { type: 'checkbox' });
       input.checked = s.on;
@@ -670,6 +683,8 @@ function showPicked() {
     pairs.push(['search', (kind && mine.label && mine.label.indexOf(kind) >= 0)
       ? mine.label : [kind, mine.label].filter(Boolean).join(', ')]);
   }
+  if (mine && mine.seed !== undefined && mine.seed !== null)
+    pairs.push(['seed', `${mine.seed}`]);
   if (set.parent) pairs.push(['parent', set.parent[index] < 0 ? 'root' : set.parent[index]]);
   const p = set.tcp[index];
   pairs.push(['tool', `${p[0]}, ${p[1]}, ${p[2]}`]);

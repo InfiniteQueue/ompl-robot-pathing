@@ -13,15 +13,58 @@ The one thing recorded about what happened *inside* a pass is its convergence, a
 ``progress`` note ahead of the stage it produced: each attempt that was kept, when, and
 what the route cost after it.  Both timed passes spend their budget in full, so this is
 the only place that says how much of a budget was still buying anything.
+
+**A thread may write to a buffer instead of the file, and that is what lets refinements
+run at once.**  This is one stream with no locking, and a stage is one write per waypoint
+-- 20505 of them on one real route -- so two refinements writing together would interleave
+two segments inside one route's stages and the file would describe a route nobody planned.
+:func:`bind` points a thread at a buffer of its own; :func:`flush` replays one, on one
+thread, in whatever order the caller wants the blocks to appear.  :mod:`weldpath.parallel`
+does both around every attempt it runs, so the file a parallel run writes is the file a
+sequential run would have written.
 """
 from __future__ import annotations
 
 import copy
+import threading
 
 import numpy as np
 
 _fh = None
 _route = 0
+# Where this thread's writes go: its own buffer where :func:`bind` gave it one, the file
+# otherwise.  Thread-local rather than threaded through the calls for the reason
+# ``parallel.setting`` is a setting -- the writers are five and six frames below whoever
+# started the work, a refinement to a leg to a pass, and a handle passed down all of them
+# would say nothing at any of them.
+_local = threading.local()
+
+
+class _Route:
+    """A route heading held in a buffer, whose number is not known until it is flushed."""
+
+    __slots__ = ("title",)
+
+    def __init__(self, title: str):
+        self.title = title
+
+
+def _write(text: str) -> None:
+    """One piece of trace: to this thread's buffer where it has one, else to the file."""
+    if _fh is None:
+        return
+    buf = getattr(_local, "buffer", None)
+    if buf is None:
+        _fh.write(text)
+    else:
+        buf.append(text)
+
+
+def _write_route(title: str) -> None:
+    """The one write that is not idempotent: it numbers the block as it writes it."""
+    global _route
+    _route += 1
+    _fh.write(f"\n--- route {_route}: {title}\n")
 
 _LEGEND = """\
 One block per route handed to refinement, one table per stage.  Columns:
@@ -56,33 +99,69 @@ def stop() -> None:
     _fh = None
 
 
-def active() -> bool:
-    """Whether a trace is being written, for a caller deciding how to schedule around it.
+def buffer() -> list:
+    """A buffer for one thread's trace, to be handed to :func:`bind` on that thread.
 
-    The file is one stream of stages belonging to one route at a time, so a caller that
-    would otherwise run several routes at once has to know not to.
+    Made by the caller rather than by ``bind`` so that the caller holds it afterwards:
+    binding happens on the worker and flushing on the thread that owns the ordering, and
+    those are not the same thread.
     """
-    return _fh is not None
+    return []
+
+
+def bind(buf: list | None) -> None:
+    """Send this thread's trace to ``buf``, or back to the file with ``None``.
+
+    Call it on the thread whose writes are being redirected -- the binding is thread-local,
+    so binding from the thread that *starts* a worker would redirect the wrong one.
+    """
+    _local.buffer = buf
+
+
+def flush(buf: list) -> None:
+    """Replay one buffer into the file.  One thread only, in the order blocks should read.
+
+    **This is where routes are numbered**, not where they are written.  The number counts
+    blocks in the file, so taking it on the worker would record which thread reached the
+    line first rather than where the block ended up -- a number that moved with the thread
+    scheduling, which is the one thing a diagnostic may not do.
+    """
+    if _fh is None or not buf:
+        return
+    for item in buf:
+        if isinstance(item, _Route):
+            _write_route(item.title)
+        else:
+            _fh.write(item)
+    buf.clear()
+    _fh.flush()
 
 
 def section(title: str) -> None:
     """A heading for whatever follows, such as the segment being planned."""
-    if _fh is not None:
-        _fh.write(f"\n{'=' * 100}\n=== {title}\n")
+    _write(f"\n{'=' * 100}\n=== {title}\n")
+    if _fh is not None and getattr(_local, "buffer", None) is None:
+        # Flushed as written so a run killed partway, as an hours-long one may be, leaves
+        # every segment it finished on disk.  A buffered thread cannot do that -- its
+        # bytes are not in the file yet -- so ``flush`` does it when they arrive.
         _fh.flush()
 
 
 def route(title: str) -> None:
     """Start a new route; the stages written after this belong to it."""
-    global _route
-    if _fh is not None:
-        _route += 1
-        _fh.write(f"\n--- route {_route}: {title}\n")
+    if _fh is None:
+        return
+    buf = getattr(_local, "buffer", None)
+    if buf is None:
+        _write_route(title)
+    else:
+        # Held unnumbered: see ``flush``, which is the only place that knows where this
+        # block will sit among the blocks of the threads beside it.
+        buf.append(_Route(title))
 
 
 def note(text: str) -> None:
-    if _fh is not None:
-        _fh.write(f"    {text}\n")
+    _write(f"    {text}\n")
 
 
 def stage(name: str, model, states, sources=None) -> None:
@@ -98,7 +177,7 @@ def stage(name: str, model, states, sources=None) -> None:
     states = [np.asarray(q, dtype=float) for q in states]
     marked = set(sources or ())
     tcp = np.array([cell.tcp_at(q) / scale for q in states]) if states else np.zeros((0, 3))
-    w = _fh.write
+    w = _write
     w(f"\nstage {name}: {len(states)} points\n")
     w("  idx src near     clr    pen j5 | "
       + " ".join(f"{n[-10:]:>10s}" for n in cell.joint_names)

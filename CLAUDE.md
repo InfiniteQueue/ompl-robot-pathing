@@ -15,14 +15,26 @@ live in `docs/findings.md` and are not binding — see **Reference material** be
 
 ## Tests
 
-**No test suite is tracked in this repository.** About forty-five `*_test.py` files exist,
-all of them inside session scratchpad directories under `%TEMP%\claude\...`, which are
-temporary and per-session. Anything written there is gone as far as the next session is
-concerned, and `docs/findings.md` refers to suites — `tree_test`, `recut_test` — that
-cannot be run from a clean checkout.
+**Two tests are tracked, both in `tests/`.** Run either with
+`./.venv/Scripts/python.exe tests/<name>.py`, from anywhere — each stubs what it needs,
+so neither wants a cell or a study and both finish well inside a second.
+
+| | what it holds |
+|---|---|
+| `detour_seed_test.py` | a detour's legs draw each gun opening's seed from a block of its own, and the block names the opening rather than the order the legs happened to try it in |
+| `stage_trace_test.py` | the stage trace a parallel run writes is byte for byte the file a sequential run would have written, route numbering included |
+
+There is no runner and no framework: each prints what it found, exits non-zero, and says
+what broke.
+
+**Everything else is untracked.** About forty-five `*_test.py` files exist, all of them
+inside session scratchpad directories under `%TEMP%\claude\...`, which are temporary and
+per-session. Anything written there is gone as far as the next session is concerned, and
+`docs/findings.md` refers to suites — `tree_test`, `recut_test` — that cannot be run
+from a clean checkout.
 
 So: a suite written to the scratchpad is a working tool, not a deliverable. If a test is
-meant to hold a guarantee over time, it has to be committed.
+meant to hold a guarantee over time, it has to be committed, as that one was.
 
 ## Studies and data
 
@@ -38,6 +50,13 @@ meant to hold a guarantee over time, it has to be committed.
 ## Running things
 
 - Ask before any test expected to take longer than **three minutes**.
+- A recorded search can be stepped through instead of re-run. `plan_joint` and
+  `plan_cartesian` each build their generator with `np.random.default_rng(budget.seed)`
+  and draw from nothing else, so a seed replays a search exactly: reconstruct the draw
+  sequence and iteration *k* is the configuration the tree aimed at on its *k*th sample.
+  Geometry changes only where an extend stopped, never what it was reaching for. The seed
+  is in the log line and in each solve entry of a `.treedata.js`, so two searches reading
+  the same seed asked the same question whatever their labels say.
 - Report what the run actually did. If it failed, say so with the output; if a step was
   skipped, say that.
 
