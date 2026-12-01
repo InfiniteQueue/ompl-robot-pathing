@@ -229,7 +229,8 @@ phase. It is a plausible schedule for the consumer to read, not a controller-ver
 
 Every segment runs from the pose of the locator named in `from` to the pose of the locator
 named in `to`, so the path starts at the manifest's first locator. Both ends are checked
-after generation, with any deviation over 1 mm reported as a warning.
+after generation, with any deviation over 1 mm reported as a warning — except at a
+[flexible via](#flexible-vias), which the refinement is allowed to move.
 
 `start_state`'s gun entry is an **opening in millimetres**, like every other opening in the
 manifest — the key is named `..._mm` — and is converted to a joint angle on load. Reading it
@@ -241,6 +242,42 @@ asked for more than the gun has.
 getting the robot from wherever it is onto the first locator is left to the caller. It is
 not what a difficult transit detours through: those poses are searched for per transit, by
 `weldpath.fallback`.
+
+## Flexible vias
+
+A locator with `"is_flexible": true` in the manifest is a via that the refinement may move
+but not delete. A locator without the key is fixed. Welds and the manifest's first and last
+locators are always fixed, even if they are marked flexible; the run log names each such
+marking it ignores.
+
+The path search does not change. Each segment still runs from one locator to the next, and
+a flexible via is placed and searched to exactly like any other. The refinement is what
+changes: it runs from one fixed locator to the next. The segments meeting at a flexible via
+are refined as one route with the via kept in it, and then cut back into segments at
+wherever the via ended up. So the output still has one segment per pair of locators, and
+the two either side of a flexible via still meet.
+
+What each pass does with a flexible via:
+
+| pass | flexible via |
+|---|---|
+| shortcut | never cut past; the route either side is shortened as if it were an end |
+| simplify | always kept |
+| stand-off | backed off with the other waypoints |
+| polish | drawn for relocation like any other waypoint, never dropped |
+| stop band | nudged out if it can be; left where it is if it cannot, as a fixed one would be |
+
+A flexible via stays where it was placed when:
+
+* **the gun changes there.** The two legs either side are flown at different openings, and
+  a route is refined at one opening.
+* **a segment beside it failed its search.** There is no route on that side to meet.
+
+Both are logged. A via that did move is logged with how far it went, in mm and degrees.
+
+A group of segments is refined and checked against the margin of a single transit between
+its two fixed ends. With a weld at either end, the segments inside the group can therefore
+pass closer to the parts than a via-to-via transit would normally be allowed to.
 
 ## Choosing a joint solution for a locator
 

@@ -1717,7 +1717,7 @@ def _run(args: argparse.Namespace, directory: str) -> int:
     timing = output_mod.Timing(dynamics, args.linear_speed_mm_s)
     document = output_mod.build_document(cell, man, segments, timing)
 
-    for problem in output_mod.check_endpoints(document, man):
+    for problem in output_mod.check_endpoints(document, man, flexible=planner.flexible):
         print(f"warning: {problem}", file=sys.stderr)
     for problem in output_mod.check_stop_band(document, cell):
         print(f"warning: {problem}", file=sys.stderr)

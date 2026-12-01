@@ -152,7 +152,8 @@ def build_document(cell: Cell, man: Manifest, segments: list[Segment],
     }
 
 
-def check_endpoints(document: dict, man: Manifest, tol_mm: float = 1.0) -> list[str]:
+def check_endpoints(document: dict, man: Manifest, tol_mm: float = 1.0,
+                    flexible: frozenset[str] | set[str] = frozenset()) -> list[str]:
     """Verify each planned segment runs between the two locators it names.
 
     The consumer relies on the end of a segment being its ``to`` locator, and the path is
@@ -171,6 +172,11 @@ def check_endpoints(document: dict, man: Manifest, tol_mm: float = 1.0) -> list[
     The waypoint's own ``is_weld`` mark says which it is.  A weld phase whose imported pose
     could not be reached keeps the stand-off, and is reported here: the program then names
     the weld somewhere other than where the study put it.
+
+    ``flexible`` names the vias the refinement was free to move, which are not checked:
+    ending somewhere other than the pose the study gave is what being flexible permits,
+    and the run log says how far each one went.  The two segments either side of one are
+    cut from one refined route at the same state, so they still meet.
     """
     planned = {loc.name: np.array(loc.pose_world, dtype=float) for loc in man.locators}
     imported = {loc.name: np.array(loc.export_pose, dtype=float) for loc in man.locators}
@@ -188,6 +194,8 @@ def check_endpoints(document: dict, man: Manifest, tol_mm: float = 1.0) -> list[
         weld = (seg["phases"][0]["waypoints"][0].get("is_weld", False),
                 seg["phases"][-1]["waypoints"][-1].get("is_weld", False))
         for (verb, locator, got), at_weld in zip(ends, weld):
+            if locator in flexible:
+                continue
             target = (imported if at_weld else planned)[locator]
             error = float(np.linalg.norm(got - target[:3, 3]))
             if error > tol_mm:

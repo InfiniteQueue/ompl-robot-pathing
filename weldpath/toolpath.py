@@ -24,7 +24,7 @@ from . import meshprep
 from . import stagetrace
 from . import treetrace
 from .cell import PROBE_EPSILON_MM, STOP_BAND_JOINT, Cell
-from .manifest import Locator, Manifest
+from .manifest import Locator, Manifest, flexible_locators
 from .cartesian import CartesianBudget
 from .jointtree import JointBudget
 from .fallback import FallbackFinder
@@ -33,8 +33,8 @@ from . import parallel
 from .planning import (DEFAULT_FINISH_ATTEMPTS, LIN, PTP, Deadline, LinearZone,
                        MotionModel, OmplBudget, PlanningError,
                        Relocation, StandOff, opening_cap, snap_opening, unique_openings,
-                       plan_freespace, _flatten, _refine_runs, _stop_cost,
-                       validate)
+                       plan_freespace, _flatten, _refine_chain, _same_opening,
+                       _stop_cost, rotation_angle, validate)
 
 
 
@@ -43,6 +43,11 @@ from .planning import (DEFAULT_FINISH_ATTEMPTS, LIN, PTP, Deadline, LinearZone,
 # and one much finer would pay for a cut well past the point the refusal is answered.  The
 # hull shrinks with every step, so this converges on its own and the floor is what stops it.
 RECUT_FRACTION = 0.5
+
+
+def _mm(opening: float | None) -> str:
+    """A gun opening for a log line, where ``None`` is a cell with no gun joint."""
+    return "no gun state" if opening is None else f"{opening:g} mm"
 
 
 def _took(seconds: float) -> str:
@@ -434,6 +439,11 @@ class ToolpathPlanner:
         self.start_q = man.start_q(cell.joint_names)
         # Gun opening each locator turned out to be reachable at, filled in by run().
         self.openings: dict[str, float] = {}
+        # Vias the refinement may move but not delete; see manifest.flexible_locators.
+        self.flexible, self._flexible_ignored = flexible_locators(man)
+        # How far each flexible via ended up from where it was placed, in mm and degrees,
+        # filled in by _refine_pending for the ones that moved.
+        self.flexible_moves: dict[str, tuple[float, float]] = {}
         # Poses to route a difficult transit through are searched for per transit and only
         # when one is needed; see weldpath.fallback and _fallback_for.
         self._fallback_args = dict(fallback_mm=fallback_mm, step_mm=fallback_step_mm,
@@ -982,6 +992,13 @@ class ToolpathPlanner:
         locators = man.locators
         if len(locators) < 2:
             return []
+        for name, why in self._flexible_ignored:
+            self.log(f"  '{name}' is marked flexible, but is held fixed: {why}")
+        if self.flexible:
+            names = [loc.name for loc in locators if loc.name in self.flexible]
+            self.log(f"  {len(names)} flexible via{'' if len(names) == 1 else 's'}, "
+                     f"searched to as placed and then free to move in the refinement: "
+                     + ", ".join(names))
 
         anchors = self._place_locators()
         for attempt in range(self.recut_attempts):
@@ -1067,12 +1084,36 @@ class ToolpathPlanner:
         split made, the whole of it checked -- so it is shippable, and the passes that
         failed on it only ever had its speed to offer.  Failing the segment over them would
         throw away a working route to no end.
+
+        **A job is a group of segments, not always one.**  The search runs from each
+        locator to the next, but the refinement runs from one fixed locator to the next:
+        segments meeting at a flexible via are one job, and their legs either side of it
+        are refined as one route with the via kept in it -- see ``_refine_chain``, and
+        ``_chains`` for when a join is left fixed after all.  With no flexible vias every
+        group is one segment and this is what it always was, seeds included.  A group stops
+        at a segment whose search failed, since a via beside one has a route to meet that
+        does not exist yet.  A refinement that fails leaves the whole group with the routes
+        it had, which all start and end on the vias as placed.
+
+        A group is refined and checked to **one margin, that of a transit between its two
+        fixed ends** -- ``_clearance_for`` of those alone.  The vias between them are hints
+        about where to go rather than ends, so the stretch is the one transit it would be
+        without them; and a group whose ends are welds would otherwise be refined to the
+        weld's margin on one side of a via and an ordinary transit's on the other, at a
+        point the via is free to cross.
         """
-        jobs = [(index, p, number)
-                for index, p in pending.items() if p.legs
+        plans = []
+        for group in self._refine_groups(segments, pending):
+            ps = [pending[index] for index in group]
+            chains, held = self._chains(ps)
+            for name, why in held:
+                self.log(f"  flexible via '{name}' is held where it was placed: {why}")
+            plans.append((group, ps, chains))
+        jobs = [(g, number) for g in range(len(plans))
                 for number in range(max(1, self.refine_attempts))]
         if not jobs:
             return
+        refining = sum(len(group) for group, _ps, _c in plans)
         # This ran on one thread whenever the stage trace was on, which --write-log turns
         # on by default, so the refinement was in practice never parallel.  The trace is
         # one file with no locking and a stage is one write per waypoint, so two
@@ -1081,8 +1122,10 @@ class ToolpathPlanner:
         # replays the buffers in submission order, as it already did for the log, so the
         # file a parallel run writes is the file a sequential one would have written.
         threads = parallel.threads(len(jobs))
-        self.log(f"refining {len(pending)} segment"
-                 f"{'' if len(pending) == 1 else 's'}: {len(jobs)} job"
+        joined = (f" as {len(plans)} route{'' if len(plans) == 1 else 's'} between fixed "
+                  f"locators" if len(plans) != refining else "")
+        self.log(f"refining {refining} segment"
+                 f"{'' if refining == 1 else 's'}{joined}: {len(jobs)} job"
                  f"{'' if len(jobs) == 1 else 's'} of up to "
                  f"{self.relocate.limits_note(self.shortcut_seconds, self.polish_seconds)}"
                  + (f", {threads} at once" if threads > 1 else ""))
@@ -1096,79 +1139,167 @@ class ToolpathPlanner:
         # carry the margins in force when the clone was taken, and are never consulted
         # against the environment again.  So the clone is taken inside the context, one
         # per job, on this thread, and each refinement then runs to the margin its own
-        # segment was planned to.
+        # segment was planned to -- or, for a group, the one margin the group is refined
+        # and checked to (see above).
         #
         # Taken even at one thread, so there is one path through here rather than two.
         views = []
-        for _index, p, _number in jobs:
-            with self._clearance_for(p.a, p.b, anchors=anchors):
+        for g, _number in jobs:
+            with self._group_clearance(plans[g][1], anchors):
                 views.append(self.cell.worker())
 
-        def attempt(index: int, p: "_Pending", number: int, view: Cell):
-            seg = segments[index]
+        def attempt(g: int, number: int, view: Cell):
+            _group, ps, chains = plans[g]
 
             def job(log):
                 try:
-                    return self._refine_legs(view, p, number, log)
+                    return self._refine_group(view, ps, chains, number, log)
                 except PlanningError as exc:
-                    log(f"    ! {seg.source} -> {seg.target} attempt {number + 1} could "
-                        f"not be refined, so the route it had stands: {exc}")
+                    log(f"    ! {ps[0].a.name} -> {ps[-1].b.name} attempt {number + 1} "
+                        f"could not be refined, so the route it had stands: {exc}")
                     return None
 
             return job
 
         done = parallel.run(
-            [attempt(index, p, number, view)
-             for (index, p, number), view in zip(jobs, views)], threads, self.log)
+            [attempt(g, number, view) for (g, number), view in zip(jobs, views)],
+            threads, self.log)
         self.cell.absorb(*views)
 
-        # The quickest attempt per segment, then assembled in segment order on this thread.
+        # The quickest attempt per group, then assembled in segment order on this thread.
         best: dict = {}
-        for (index, _p, _number), got in zip(jobs, done):
-            if got is not None and (index not in best or got[0] < best[index][0]):
-                best[index] = got
-        for index, p in pending.items():
-            if not p.legs:
-                continue
-            seg = segments[index]
-            if index in best and self.refine_attempts > 1:
-                costs = ", ".join(f"{got[0]:.2f}" for (i, _p, _n), got in zip(jobs, done)
-                                  if got is not None and i == index)
-                self.log(f"  {seg.source} -> {seg.target}: {costs} s over "
+        for (g, _number), got in zip(jobs, done):
+            if got is not None and (g not in best or got[0] < best[g][0]):
+                best[g] = got
+        for g, (group, ps, _chains) in enumerate(plans):
+            if g in best and self.refine_attempts > 1:
+                costs = ", ".join(f"{got[0]:.2f}" for (i, _n), got in zip(jobs, done)
+                                  if got is not None and i == g)
+                self.log(f"  {ps[0].a.name} -> {ps[-1].b.name}: {costs} s over "
                          f"{self.refine_attempts} attempts, keeping the quickest")
-            legs = best[index][1] if index in best else p.legs
-            try:
-                with self._clearance_for(p.a, p.b, anchors=anchors):
-                    seg.phases, seg.raw_phases = self._assemble(p, legs)
-            except PlanningError as exc:
-                seg.error = str(exc)
-                self.log(f"  ! {seg.source} -> {seg.target}: {exc}")
+            for s, (index, p) in enumerate(zip(group, ps)):
+                seg = segments[index]
+                legs = best[g][1][s] if g in best else p.legs
+                try:
+                    with self._group_clearance(ps, anchors):
+                        seg.phases, seg.raw_phases = self._assemble(p, legs)
+                except PlanningError as exc:
+                    seg.error = str(exc)
+                    self.log(f"  ! {seg.source} -> {seg.target}: {exc}")
+                if s > 0 and g in best:
+                    self._report_move(p.a, p.qa, legs)
 
-    def _refine_legs(self, cell: Cell, p: "_Pending", number: int, log):
-        """One attempt at one segment: every leg refined, and what the result costs.
+    def _group_clearance(self, ps: list["_Pending"], anchors):
+        """The clearance context a group is refined and assembled in: its fixed ends'."""
+        return self._clearance_for(ps[0].a, ps[-1].b, anchors=anchors)
 
-        Each leg is refined at the gun opening it is flown at, which the refinement may
-        itself change -- ``_stand_off`` trades the opening for air around the tool -- so
-        the opening comes back with the leg and travels on to ``_assemble``.
+    def _refine_groups(self, segments: list[Segment], pending: dict) -> list[list[int]]:
+        """Indices of the segments refined together, in order.
 
-        The cost is the stop-to-stop time of the whole segment under the penalty, which is
+        A group runs from one fixed locator to the next: a segment joins the one before it
+        where the locator between them is flexible.  A segment with nothing to refine --
+        its search failed, so there is no route -- ends the group it would have joined, and
+        the vias either side of it stay where they were placed.
+        """
+        groups: list[list[int]] = []
+        for index, seg in enumerate(segments):
+            p = pending.get(index)
+            if p is None or not p.legs:
+                continue
+            if (groups and groups[-1][-1] == index - 1
+                    and p.a.name in self.flexible):
+                groups[-1].append(index)
+            else:
+                groups.append([index])
+        return groups
+
+    def _chains(self, ps: list["_Pending"]) -> tuple[list[list[tuple[int, int]]],
+                                                     list[tuple[str, str]]]:
+        """A group's legs, as the routes they are refined in: lists of ``(segment, leg)``.
+
+        Legs follow one another through the group, a segment's last leg ending on the via
+        its next begins on.  At a flexible via the two are one route, refined together
+        with the via kept in it -- provided both are flown at the same gun opening.  Where
+        the gun changes the robot stands still at the via while it does, so the via is an
+        end of two legs at two openings, and moving it would mean re-checking each leg at
+        its own: it is left fixed, and named, rather than moved under one opening's
+        checks.  The same goes for legs that do not meet exactly there, which should not
+        happen.
+
+        Within a segment, legs are never joined: they are a detour's gun states, which
+        change at the fallback pose between them.
+        """
+        chains: list[list[tuple[int, int]]] = []
+        held: list[tuple[str, str]] = []
+        for s, p in enumerate(ps):
+            for leg in range(len(p.legs)):
+                if s > 0 and leg == 0 and chains:
+                    prev = chains[-1][-1]
+                    runs_a, open_a = ps[prev[0]].legs[prev[1]]
+                    runs_b, open_b = p.legs[0]
+                    end, start = _flatten(runs_a), _flatten(runs_b)
+                    meet = bool(end and start
+                                and np.allclose(end[-1], start[0], atol=1e-9))
+                    if meet and _same_opening(open_a, open_b):
+                        chains[-1].append((s, 0))
+                        continue
+                    held.append((p.a.name, "the routes either side do not meet there"
+                                 if not meet else
+                                 f"the gun changes there, from {_mm(open_a)} to "
+                                 f"{_mm(open_b)}"))
+                chains.append([(s, leg)])
+        return chains, held
+
+    def _refine_group(self, cell: Cell, ps: list["_Pending"], chains, number: int, log):
+        """One attempt at one group: every route refined, and what the result costs.
+
+        Returns the cost and, per segment, its legs as ``_assemble`` takes them.  Each
+        route is refined at the gun opening it is flown at, which the refinement may itself
+        change -- ``_stand_off`` trades the opening for air around the tool -- so the
+        opening comes back with every leg of the route and travels on to ``_assemble``.
+
+        The cost is the stop-to-stop time of the whole group under the penalty, which is
         what the passes themselves work against, so ranking two attempts by it ranks them
         on the thing they were trying to improve.
+
+        Seeded per route as a segment's legs always were, so a group of one segment draws
+        exactly what it drew before groups existed.
         """
-        out = []
-        for leg, (runs, opening) in enumerate(p.legs):
+        out: list[list] = [[None] * len(p.legs) for p in ps]
+        for c, chain in enumerate(chains):
+            s0, l0 = chain[0]
+            opening = ps[s0].legs[l0][1]
             with cell.gun_opening(opening):
-                got, chosen = _refine_runs(
-                    cell, runs, zone=self.zone,
+                got, chosen = _refine_chain(
+                    cell, [ps[s].legs[leg][0] for s, leg in chain], zone=self.zone,
                     shortcut_seconds=self.shortcut_seconds,
                     polish_seconds=self.polish_seconds,
                     check_step=self.check_step, relocate=self.relocate,
                     opening=opening, stand_off=self.stand_off, gun=self.gun,
-                    seed=number * _ATTEMPT_SEED_STRIDE + leg, log=log)
-            out.append((got, chosen))
+                    seed=number * _ATTEMPT_SEED_STRIDE + c,
+                    names=[ps[s].a.name for s, _leg in chain[1:]], log=log)
+            for (s, leg), runs in zip(chain, got):
+                out[s][leg] = (runs, chosen)
         model = MotionModel(cell, max_step=self.check_step, zone=self.zone)
-        cost = sum(_stop_cost(model, _flatten(runs)) for runs, _o in out)
+        cost = sum(_stop_cost(model, _flatten(runs)) for legs in out for runs, _o in legs)
         return cost, out
+
+    def _report_move(self, loc: Locator, placed: np.ndarray, legs: list) -> None:
+        """Say how far the refinement moved a flexible via, and remember it.
+
+        Read off the segment leaving it, whose first state is where the via now stands.
+        """
+        if not legs or not legs[0][0]:
+            return
+        now = _flatten(legs[0][0])[0]
+        was_pose, now_pose = self.cell.pose_mm(placed), self.cell.pose_mm(now)
+        mm = float(np.linalg.norm(now_pose[:3, 3] - was_pose[:3, 3]))
+        deg = float(np.rad2deg(rotation_angle(was_pose, now_pose)))
+        if mm < 0.01 and deg < 0.01:
+            return
+        self.flexible_moves[loc.name] = (mm, deg)
+        self.log(f"  flexible via '{loc.name}' moved {mm:.1f} mm and {deg:.1f} deg from "
+                 f"where it was placed")
 
     def _place_locators(self) -> dict[str, np.ndarray]:
         """Solve every locator in manifest order, seeding each from the last that placed.

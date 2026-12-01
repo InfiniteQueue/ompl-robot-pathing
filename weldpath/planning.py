@@ -674,7 +674,8 @@ class MotionModel:
         return self.cell.penalty is not None and self.cell.penalty.enabled
 
 
-def simplify(model: MotionModel, path: list[np.ndarray], log=None) -> list[np.ndarray]:
+def simplify(model: MotionModel, path: list[np.ndarray], log=None,
+             keep: list[int] | None = None) -> list[np.ndarray]:
     """Reduce a path to the fewest waypoints that still traverse it without collision.
 
     From each kept waypoint, reach for the furthest later waypoint the robot can get to
@@ -727,9 +728,16 @@ def simplify(model: MotionModel, path: list[np.ndarray], log=None) -> list[np.nd
     where the adjacent reach is refused or unpriceable rather than merely dear, so removal
     downstream would fail as well.  The log line is what will say which of the two is
     happening; nothing here assumes it.
+
+    ``keep`` are points that may not be reached past, and it is rewritten in place to
+    where they stand in the route returned.  The walk treats each as the end of the path
+    it is reducing, which is what it would be if the route were cut there.
     """
+    keep = keep if keep is not None else []
     if len(path) < 3:
         return [p.copy() for p in path]
+    stops = sorted(k for k in set(keep) if 0 < k < len(path) - 1)
+    placed: dict[int, int] = {}
     factors: dict[int, float] = {}
 
     def factor(k: int) -> float:
@@ -750,10 +758,11 @@ def simplify(model: MotionModel, path: list[np.ndarray], log=None) -> list[np.nd
 
     out = [path[0]]
     i = 0
-    last = len(path) - 1
     paid = paid_for = 0
     premium = 0.0
     while i < len(path) - 1:
+        # The end of the stretch being reduced: the next kept point, or the path's own.
+        last = next((k for k in stops if k > i), len(path) - 1)
         j = last
         # Reaches that are legal and priceable and merely cost more than the polyline,
         # recorded as the walk makes them, nearest ``last`` first.  Only read when the
@@ -798,7 +807,9 @@ def simplify(model: MotionModel, path: list[np.ndarray], log=None) -> list[np.nd
             paid_for += j - i - 1
             premium += chord - plain
         out.append(path[j])
+        placed[j] = len(out) - 1
         i = j
+    keep[:] = [placed.get(k, k) for k in keep]
     if log and paid:
         log(f"      simplify: paid {premium:.2f} s to reach past {paid_for} waypoint"
             f"{'' if paid_for == 1 else 's'} the robot may not stop at, over {paid} "
@@ -861,6 +872,7 @@ class Relocation:
 def polish(model: "MotionModel", path: list[np.ndarray], *, time_budget: float = 5.0,
            rng: np.random.Generator | None = None,
            relocate: Relocation | None = None,
+           keep: list[int] | None = None,
            log=None) -> list[np.ndarray]:
     """Remove and relocate waypoints of the reduced path, judged on penalised time.
 
@@ -898,9 +910,16 @@ def polish(model: "MotionModel", path: list[np.ndarray], *, time_budget: float =
     refinement is deferred until every segment has been searched and which may yet be
     discarded.  Those return untouched, and the leg that is kept meets the floor when it is
     really refined, by ``_refine_runs``.
+
+    ``keep`` are waypoints that may be relocated but never removed -- flexible vias -- and
+    it is rewritten in place to where they stand in the route returned.  They are drawn
+    for relocation like any other interior waypoint, and this is the one pass that moves
+    them.
     """
+    keep = keep if keep is not None else []
     if len(path) < 3 or time_budget <= 0:
         return [np.asarray(p, dtype=float).copy() for p in path]
+    kept = list(keep)
 
     cell = model.cell
     rng = rng or np.random.default_rng(1)
@@ -920,7 +939,7 @@ def polish(model: "MotionModel", path: list[np.ndarray], *, time_budget: float =
     before = sum(costs)
     started = time.time()
     deadline = started + time_budget
-    dropped = moved = tried = 0
+    dropped = moved = moved_kept = tried = 0
     progress: list[tuple[int, float, float]] = []
     # Waypoints already shown not worth removing, by the three states the question is
     # about.  A sweep follows every relocation that is kept and asks it of every interior
@@ -937,13 +956,16 @@ def polish(model: "MotionModel", path: list[np.ndarray], *, time_budget: float =
         return tried < floor or time.time() < deadline
 
     def drop_sweep() -> None:
-        nonlocal dropped
+        nonlocal dropped, kept
         k = 1
         # Under the same rule as the sampling loop, so that a relocation accepted past
         # the deadline still gets the removal sweep the pass promises follows every one.
         # Counting attempts, every sweep runs to the end: it is bounded by the points, and
         # the attempt that earned it has already been counted.
         while k < len(pts) - 1 and (limit > 0 or unfinished()):
+            if k in kept:
+                k += 1
+                continue
             triple = (pts[k - 1].tobytes(), pts[k].tobytes(), pts[k + 1].tobytes())
             if triple in keeps:
                 k += 1
@@ -961,6 +983,7 @@ def polish(model: "MotionModel", path: list[np.ndarray], *, time_budget: float =
             del pts[k], fac[k]
             costs[k - 1:k + 1] = [direct]
             dropped += 1
+            kept = [m - 1 if m > k else m for m in kept]
             # Deliberately not advancing: the point that has just moved into k is now next
             # to a different neighbour and deserves its own test.
 
@@ -1008,9 +1031,11 @@ def polish(model: "MotionModel", path: list[np.ndarray], *, time_budget: float =
         pts[k], fac[k] = candidate, f
         costs[k - 1], costs[k] = first, second
         moved += 1
+        moved_kept += k in kept
         drop_sweep()
         progress.append((tried, time.time() - started, sum(costs)))
 
+    keep[:] = kept
     stagetrace.note(_progress_note("polish", before, progress, tried,
                                    time.time() - started))
     if log:
@@ -1025,8 +1050,9 @@ def polish(model: "MotionModel", path: list[np.ndarray], *, time_budget: float =
         # This read "relocated 20 waypoints" of a four-point route, which has two
         # interior points to draw from.  Phrased as kept-from-attempts to match
         # ``shortcut``, which counts the same way.
+        of_kept = (f" ({moved_kept} of a flexible via)" if kept else "")
         log(f"      polish: dropped {dropped} waypoints and kept {moved} "
-            f"relocations from {tried} attempts, penalised time "
+            f"relocations{of_kept} from {tried} attempts, penalised time "
             f"{before:.2f} -> {after:.2f} s "
             f"({gain:.0f}% better), {len(pts)} points{_last_gain(progress)}{held}"
             + (f", {time.time() - started:.1f}s" if limit else ""))
@@ -1040,7 +1066,7 @@ STOP_BAND_NUDGES_DEG = (0.5, 5.0, 15.0)
 
 
 def clear_stop_band(model: "MotionModel", path: list[np.ndarray],
-                    log=None) -> list[np.ndarray]:
+                    log=None, keep: list[int] | None = None) -> list[np.ndarray]:
     """Take every interior waypoint out of the joint 5 stop band, or refuse the route.
 
     The band constrains where the robot may **stop**, not where it may travel, so the
@@ -1059,12 +1085,20 @@ def clear_stop_band(model: "MotionModel", path: list[np.ndarray],
 
     Neither working is a ``PlanningError``, which the caller treats like any other failed
     route: the next gun opening, the next fallback pose.
+
+    ``keep`` are flexible vias, rewritten in place to where they stand in the route
+    returned.  One in the band may be nudged but not removed, and where it cannot be
+    nudged it stays where it is rather than refusing the route: as a fixed locator it would
+    have been an end, which this pass leaves alone, and being flexible should not make a
+    route worse off than that.
     """
+    keep = keep if keep is not None else []
     cell = model.cell
     if cell.stop_band_rad <= 0.0 or len(path) < 3:
         return path
     pts = [np.asarray(p, dtype=float).copy() for p in path]
-    removed = nudged = 0
+    kept = list(keep)
+    removed = nudged = held = 0
     k = 1
     while k < len(pts) - 1:
         q = pts[k]
@@ -1074,7 +1108,7 @@ def clear_stop_band(model: "MotionModel", path: list[np.ndarray],
         a, b = pts[k - 1], pts[k + 1]
         fa, fb = model.penalty_factor(a), model.penalty_factor(b)
         options = []                            # (cost, replacement or None to remove)
-        if not model.refuses(a, b, [q]):
+        if k not in kept and not model.refuses(a, b, [q]):
             direct = model.check_and_cost(a, b, fa=fa, fb=fb, stops=True)
             if direct is not None:
                 options.append((direct, None))
@@ -1102,6 +1136,10 @@ def clear_stop_band(model: "MotionModel", path: list[np.ndarray],
             if found is not None:
                 options.append(found)
                 break                           # the nearer side worked
+        if not options and k in kept:
+            held += 1
+            k += 1
+            continue
         if not options:
             raise PlanningError(
                 f"waypoint {k} of {len(pts)} stops with joint 5 at "
@@ -1111,15 +1149,19 @@ def clear_stop_band(model: "MotionModel", path: list[np.ndarray],
         _, replacement = min(options, key=lambda o: o[0])
         if replacement is None:
             del pts[k]
+            kept = [m - 1 if m > k else m for m in kept]
             removed += 1                        # the point now at k is tested next
         else:
             pts[k] = replacement
             nudged += 1
             k += 1
-    if log and (removed or nudged):
+    keep[:] = kept
+    if log and (removed or nudged or held):
         log(f"      stop band: removed {removed} and moved {nudged} waypoints holding "
             f"joint 5 within {np.rad2deg(cell.stop_band_rad):g} deg of zero, "
-            f"{len(pts)} points")
+            f"{len(pts)} points"
+            + (f"; {held} flexible via{'' if held == 1 else 's'} left in it, being "
+               f"impossible to move out" if held else ""))
     return pts
 
 
@@ -1388,6 +1430,7 @@ def _refine(model: "MotionModel", path: list[np.ndarray], *, shortcut_seconds: f
             gun: "GunPreference | None" = None,
             check_step: float | None = None,
             deadline: "Deadline | None" = None, seed: int = 0,
+            keep: list[int] | None = None,
             log=print) -> tuple[list[np.ndarray], float | None]:
     """The whole post-processing chain, in the order the passes need to run.
 
@@ -1406,7 +1449,13 @@ def _refine(model: "MotionModel", path: list[np.ndarray], *, shortcut_seconds: f
     with the route.  It is gated on the polish budget rather than on its own switch alone:
     a leg deferring its refinement is one that may yet be discarded, and the trials are
     worth paying for once, on the leg that will ship.
+
+    ``keep`` are waypoints of ``path`` that every pass must leave in the route -- the
+    flexible vias of a route joined across them -- and it is rewritten in place to where
+    they stand in the route returned.  ``polish`` may relocate them and the stand-off may
+    back them off with the rest; nothing may delete them.
     """
+    keep = keep if keep is not None else []
     if shortcut_seconds <= 0 and polish_seconds <= 0:
         log(f"      leaving {len(path)} points unrefined for now: no budget at this "
             f"stage, and the route may yet be discarded")
@@ -1420,9 +1469,9 @@ def _refine(model: "MotionModel", path: list[np.ndarray], *, shortcut_seconds: f
     # 0 is what each pass uses on its own, so a single attempt is what it always was.
     improved = shortcut(model, path, time_budget=shortcut_seconds, anchors=anchors,
                         attempts=(relocate or Relocation()).shortcut_attempts,
-                        rng=np.random.default_rng(seed), log=log)
+                        rng=np.random.default_rng(seed), keep=keep, log=log)
     stagetrace.stage("shortcut", model, improved)
-    reduced = simplify(model, improved, log=log)
+    reduced = simplify(model, improved, log=log, keep=keep)
     stagetrace.stage("simplify", model, reduced)
     chosen = opening
     if polish_seconds > 0:
@@ -1452,10 +1501,10 @@ def _refine(model: "MotionModel", path: list[np.ndarray], *, shortcut_seconds: f
             model = fresh
         stagetrace.stage("stand off", model, reduced)
     polished = polish(model, reduced, time_budget=polish_seconds, relocate=relocate,
-                      rng=np.random.default_rng(seed + 1), log=log)
+                      rng=np.random.default_rng(seed + 1), keep=keep, log=log)
     stagetrace.stage("polish", model, polished)
     # Outside the budgets on purpose: a route refined with none still ships its stops.
-    cleared = clear_stop_band(model, polished, log=log)
+    cleared = clear_stop_band(model, polished, log=log, keep=keep)
     stagetrace.stage("stop band", model, cleared)
     if log and model.overreach_refusals:
         log(f"      {model.overreach_refusals} replacements refused for starting linear "
@@ -1616,6 +1665,7 @@ def shortcut(model: "MotionModel", path: list[np.ndarray], *, time_budget: float
              rng: np.random.Generator | None = None,
              anchors: list[int] | None = None,
              attempts: int = 0,
+             keep: list[int] | None = None,
              log=None) -> list[np.ndarray]:
     """Reshape a path to take less time, penalised for running close to the parts.
 
@@ -1663,7 +1713,13 @@ def shortcut(model: "MotionModel", path: list[np.ndarray], *, time_budget: float
     Work is bounded by ``attempts`` cuts tried where that is above zero, and otherwise by
     ``time_budget`` seconds, which also decides whether the pass runs at all; the result
     is always collision free, since every replacement is checked before it is kept.
+
+    ``keep`` are points of ``path`` no cut may delete, and it is rewritten in place to
+    where they stand in the route returned.  No cut spans one, so this pass never moves
+    them either -- ``polish`` is the pass that may -- and the route on each side of one is
+    shortened as though it were an end.  Each is a waypoint, so an anchor too.
     """
+    keep = keep if keep is not None else []
     if len(path) < 3 or time_budget <= 0:
         return [np.asarray(p, dtype=float).copy() for p in path]
 
@@ -1671,10 +1727,12 @@ def shortcut(model: "MotionModel", path: list[np.ndarray], *, time_budget: float
     max_step = model.max_step
     if anchors is None:
         dense, marks = _densify_marked(cell, path, max_step, model=model)
+        keep[:] = [marks[k] for k in keep]
     else:
         # Already dense: densifying again would be a no-op that invalidated the indices.
         dense = [np.asarray(p, dtype=float) for p in path]
         marks = sorted({0, len(dense) - 1, *(int(m) for m in anchors)})
+    marks[:] = sorted({*marks, *keep})
 
     # One clearance query per waypoint, cached: the geometry query dominates, so scoring a
     # candidate has to be arithmetic over remembered factors rather than fresh queries.
@@ -1731,17 +1789,21 @@ def shortcut(model: "MotionModel", path: list[np.ndarray], *, time_budget: float
         # band crossings are all forced would otherwise spend its whole budget proving it.
         span = (_band_span(model.cell, dense, rng)
                 if rng.random() < BAND_CUT_SHARE else None)
-        if span is None or span in refused:
-            span = _open_span(rng, len(dense), refused)
+        if span is None or span in refused or _straddles(span, keep):
+            span = _open_span(rng, len(dense), refused, keep)
             if span is None:
                 # Every span there is has been tried on the route as it stands.  The
                 # clock has nothing left to buy, so it is handed back rather than spent.
                 exhausted = True
                 break
         tried += 1
+        was = len(dense)
         if _try_cut(model, dense, fac, marks, rng, penalised, whole, span_cost,
                     span=span):
             cuts += 1
+            # Nothing kept lies inside the span, so everything past its start is past
+            # its end too, and moves by what the cut took out.
+            keep[:] = [k if k <= span[0] else k + len(dense) - was for k in keep]
             refused.clear()
             progress.append((tried, time.time() - started,
                              span_cost(0, len(dense) - 1)))
@@ -1765,7 +1827,14 @@ def shortcut(model: "MotionModel", path: list[np.ndarray], *, time_budget: float
     return dense
 
 
-def _open_span(rng, n: int, refused: set[tuple[int, int]]) -> tuple[int, int] | None:
+def _straddles(span: tuple[int, int], keep) -> bool:
+    """Whether a cut of ``span`` would delete one of the points in ``keep``."""
+    i, j = span
+    return any(i < k < j for k in keep)
+
+
+def _open_span(rng, n: int, refused: set[tuple[int, int]],
+               keep: list[int] | None = None) -> tuple[int, int] | None:
     """A span ``(i, j)`` of an ``n``-point route not yet refused, or ``None`` if none is left.
 
     Uniform over the spans a cut could apply to, those with at least one point between
@@ -1773,19 +1842,26 @@ def _open_span(rng, n: int, refused: set[tuple[int, int]]) -> tuple[int, int] | 
     before -- so nothing about which cuts are proposed changes, only that one already
     refused is not proposed again.
 
+    ``keep`` are points no cut may delete -- a flexible via, joined into the route it sits
+    on (see ``toolpath._refine_pending``).  A span with one strictly inside is not a span a
+    cut could apply to, so it is neither drawn nor counted, and the draw stays uniform over
+    the ones that are: the spans lying wholly within one stretch between kept points.
+
     Drawn by rejection while most spans are open, which is nearly always: a dense route
     of 150 points has eleven thousand of them and a pass tries a few hundred.  Listed
     outright once fewer than half are, so the last few are found without drawing for them.
     """
-    total = (n - 1) * (n - 2) // 2
+    bounds = sorted({0, n - 1, *(k for k in (keep or ()) if 0 < k < n - 1)})
+    total = sum((b - a) * (b - a - 1) // 2 for a, b in zip(bounds, bounds[1:]))
     if len(refused) >= total:
         return None
     if 2 * len(refused) < total:
         while True:
             i, j = sorted(int(v) for v in rng.integers(0, n, size=2))
-            if j - i >= 2 and (i, j) not in refused:
+            if j - i >= 2 and (i, j) not in refused and not _straddles((i, j), bounds):
                 return i, j
-    left = [(i, j) for i in range(n - 2) for j in range(i + 2, n)
+    left = [(i, j) for a, b in zip(bounds, bounds[1:])
+            for i in range(a, b - 1) for j in range(i + 2, b + 1)
             if (i, j) not in refused]
     return left[int(rng.integers(len(left)))]
 
@@ -4618,26 +4694,74 @@ def _refine_runs(cell: Cell, runs: list[Run], *, zone: "LinearZone | None",
     its own opening in force.  The split is redone rather than
     preserved, since the passes move the waypoints and a move's profile follows its ends.
     """
-    pts = _flatten(runs)
+    pieces, chosen = _refine_chain(
+        cell, [runs], zone=zone, shortcut_seconds=shortcut_seconds,
+        polish_seconds=polish_seconds, check_step=check_step, relocate=relocate,
+        opening=opening, stand_off=stand_off, gun=gun, deadline=deadline, seed=seed,
+        log=log)
+    return pieces[0], chosen
+
+
+def _refine_chain(cell: Cell, pieces: list[list[Run]], *, zone: "LinearZone | None",
+                  shortcut_seconds: float, polish_seconds: float, check_step: float,
+                  relocate: "Relocation | None" = None,
+                  opening: float | None = None, stand_off: "StandOff | None" = None,
+                  gun: "GunPreference | None" = None,
+                  deadline: "Deadline | None" = None, seed: int = 0,
+                  names: list[str] | None = None,
+                  log=print) -> tuple[list[list[Run]], float | None]:
+    """Refine consecutive legs as one route, and cut it back into legs where they met.
+
+    Each piece is a leg as the search left it, and each ends where the next begins: at a
+    flexible via, which is what lets them be one route here (see
+    ``toolpath._refine_pending``).  The joins are kept through every pass -- ``polish`` may
+    relocate one and the stand-off may back it off with the rest, but nothing deletes it --
+    and the refined route is cut at wherever each ended up, so every piece still runs from
+    one locator to the next and the segments either side still meet.  One piece is a leg
+    refined on its own, which is all ``_refine_runs`` is.
+
+    All of it is refined at one opening, so every piece has to be flown at the same one;
+    a join where the gun changes is a fixed point, and the caller's to leave unjoined.
+
+    ``names`` labels the joins, for the stage trace.
+    """
+    pts = _flatten(pieces[0])
+    keep: list[int] = []
+    for piece in pieces[1:]:
+        keep.append(len(pts) - 1)
+        pts.extend(_flatten(piece)[1:])
     if len(pts) < 2:
-        return runs, opening
+        return pieces, opening
     model = MotionModel(cell, max_step=check_step, zone=zone)
-    stagetrace.route("refining a leg planned earlier without a budget")
+    stagetrace.route("refining a leg planned earlier without a budget" if not keep else
+                     f"refining {len(pieces)} legs planned earlier without a budget, as "
+                     f"one route through flexible "
+                     f"{'via' if len(keep) == 1 else 'vias'} "
+                     + ", ".join(names or [str(k) for k in keep]))
     stagetrace.note(_trace_zone(zone))
     stagetrace.stage("input", model, pts)
     refined, chosen = _refine(model, pts, shortcut_seconds=shortcut_seconds,
                               polish_seconds=polish_seconds, relocate=relocate,
                               opening=opening, stand_off=stand_off, gun=gun,
                               check_step=check_step, deadline=deadline, seed=seed,
-                              log=log)
+                              keep=keep, log=log)
     if not _same_opening(chosen, opening):
         # The stand-off moved the gun and left it there; the split and the verification
         # have to read the leg at the opening it will be flown at, not the one it was
         # planned at.  See ``_refine``.
         model = MotionModel(cell, max_step=check_step, zone=zone)
-    runs = _split_runs(model, refined)
-    _traced_verify(model, runs, "refined leg", log=log)
-    return runs, chosen
+    cuts = [0, *keep, len(refined) - 1]
+    if any(b <= a for a, b in zip(cuts, cuts[1:])):
+        # Every pass is meant to keep these in order and apart; a route that has lost one
+        # cannot be cut back into its legs, and is refused like any that fails its checks.
+        raise PlanningError(f"refined route lost track of its flexible vias "
+                            f"(cut at {cuts[1:-1]} of {len(refined)} points)")
+    out = []
+    for a, b in zip(cuts, cuts[1:]):
+        runs = _split_runs(model, refined[a:b + 1])
+        _traced_verify(model, runs, "refined leg", log=log)
+        out.append(runs)
+    return out, chosen
 
 
 def _report_work(cell: Cell, before: dict[str, int], elapsed: float, log) -> None:

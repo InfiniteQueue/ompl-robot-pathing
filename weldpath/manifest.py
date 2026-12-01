@@ -89,6 +89,10 @@ class Locator:
     manifest missing the field silently welded with the tip closed, which either failed to
     place at all or placed and then stepped the gun from 0 to 0, emitting a weld phase in
     which nothing happens.
+
+    ``is_flexible`` is what the study *declared*: a via the refinement may move but not
+    delete.  Whether it is honoured is :func:`flexible_locators`'s decision, since a weld
+    and the tour's two ends are never flexible whatever they declare.
     """
     name: str
     pose_world: np.ndarray          # 4x4, translation in mm -- the pose planned against
@@ -96,6 +100,7 @@ class Locator:
     gun_opening_arrive: float | None    # mm, None where the study named none
     gun_opening_leave: float | None     # mm, None where the study named none
     pose_world_import: np.ndarray | None = None   # set when pose_world has been shifted
+    is_flexible: bool = False       # as declared; see flexible_locators
 
     @property
     def export_pose(self) -> np.ndarray:
@@ -272,6 +277,37 @@ def shift_weld_locators(man: Manifest, distance: float) -> int:
     return moved
 
 
+def flexible_locators(man: Manifest) -> tuple[set[str], list[tuple[str, str]]]:
+    """Which locators the refinement may move, and the declarations it is ignoring.
+
+    A flexible locator is a via the study has marked ``is_flexible``.  The path search
+    still runs from each locator to the next, so a flexible one is placed and searched to
+    exactly as any other.  What changes is the refinement: it runs from one fixed locator
+    to the next, through any flexible ones between them, which it may move but never
+    delete.
+
+    Three kinds of locator are fixed whatever they declare.  A weld, because its pose is
+    process data.  And the first and last, because the tour has to begin and end where the
+    study says it does.  Those declarations come back as ``(name, reason)`` so the run can
+    say it is ignoring them rather than doing so silently.
+    """
+    flexible: set[str] = set()
+    ignored: list[tuple[str, str]] = []
+    last = len(man.locators) - 1
+    for index, loc in enumerate(man.locators):
+        if not loc.is_flexible:
+            continue
+        if loc.is_weld:
+            ignored.append((loc.name, "it is a weld"))
+        elif index == 0:
+            ignored.append((loc.name, "it is the first locator"))
+        elif index == last:
+            ignored.append((loc.name, "it is the last locator"))
+        else:
+            flexible.add(loc.name)
+    return flexible, ignored
+
+
 def _opening(value) -> float | None:
     """A declared gun opening, or ``None`` where the study named none.
 
@@ -334,6 +370,7 @@ def load(directory: str) -> Manifest:
                 is_weld=bool(l.get("is_weld", False)),
                 gun_opening_arrive=_opening(l.get("gun_opening_arrive")),
                 gun_opening_leave=_opening(l.get("gun_opening_leave")),
+                is_flexible=bool(l.get("is_flexible", False)),
             )
             for l in raw.get("locators", [])
         ],
