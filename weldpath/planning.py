@@ -855,12 +855,22 @@ class Relocation:
     polish_attempts: int = 130      # relocations drawn before polish stops; 0 times it
 
     def limits_note(self, shortcut_seconds: float, polish_seconds: float) -> str:
-        """``"80 attempts shortcutting then 130 attempts polishing"``, or the seconds."""
-        def one(attempts: int, seconds: float) -> str:
-            return f"{attempts} attempts" if attempts > 0 else f"{seconds:g}s"
+        """``"80 attempts shortcutting then 130 attempts polishing"``, or the seconds.
 
-        return (f"{one(self.shortcut_attempts, shortcut_seconds)} shortcutting then "
-                f"{one(self.polish_attempts, polish_seconds)} polishing")
+        A pass whose seconds are 0 does not run at all, whatever its attempts, and is named
+        after the one that does: ``"130 attempts polishing, without shortcutting"``.  Read
+        after "up to", as every caller puts it.
+        """
+        def one(attempts: int, seconds: float, doing: str) -> str:
+            return f"{attempts} attempts {doing}" if attempts > 0 else f"{seconds:g}s {doing}"
+
+        cut = one(self.shortcut_attempts, shortcut_seconds, "shortcutting")
+        pol = one(self.polish_attempts, polish_seconds, "polishing")
+        if shortcut_seconds <= 0 < polish_seconds:
+            return f"{pol}, without shortcutting"
+        if polish_seconds <= 0 < shortcut_seconds:
+            return f"{cut}, without polishing"
+        return f"{cut} then {pol}"
 
     def draw(self, scale: float) -> tuple[float, float, float]:
         """``(low, span, exponent)`` in scene units, ready for the sampling loop."""

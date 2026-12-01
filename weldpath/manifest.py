@@ -126,6 +126,9 @@ class Manifest:
     locators: list[Locator]
     start_state: dict[str, float]
     raw: dict[str, Any] = field(repr=False, default_factory=dict)
+    # ``planning.refine_only``: skip the path search, and take each segment as the one
+    # move between its two locators.  See ToolpathPlanner._given_pair.
+    refine_only: bool = False
 
     # ---- derived -----------------------------------------------------------
     def start_q(self, joint_names: list[str]) -> np.ndarray:
@@ -377,4 +380,5 @@ def load(directory: str) -> Manifest:
         ],
         start_state=dict(raw.get("start_state", {})),
         raw=raw,
+        refine_only=bool(planning.get("refine_only", False)),
     )

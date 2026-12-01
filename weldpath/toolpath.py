@@ -34,7 +34,7 @@ from .planning import (DEFAULT_FINISH_ATTEMPTS, LIN, PTP, Deadline, LinearZone,
                        MotionModel, OmplBudget, PlanningError,
                        Relocation, StandOff, opening_cap, snap_opening, unique_openings,
                        plan_freespace, _flatten, _refine_chain, _same_opening,
-                       _stop_cost, rotation_angle, validate)
+                       _split_runs, _stop_cost, _verify_runs, rotation_angle, validate)
 
 
 
@@ -465,6 +465,8 @@ class ToolpathPlanner:
         # missing for a flexible via: the first and last locators are always fixed.
         self._fixed_before, self._fixed_after = _fixed_neighbours(man.locators,
                                                                   self.flexible)
+        # No path search: see _given_pair.
+        self.refine_only = bool(man.refine_only)
         # How far each flexible via ended up from where it was placed, in mm and degrees,
         # filled in by _refine_pending for the ones that moved.
         self.flexible_moves: dict[str, tuple[float, float]] = {}
@@ -1049,6 +1051,10 @@ class ToolpathPlanner:
         locators = man.locators
         if len(locators) < 2:
             return []
+        if self.refine_only:
+            self.log("  refine only (planning.refine_only in the manifest): no path search; "
+                     "each segment is the one move between its locators as given, and only "
+                     "the routes through flexible vias are refined")
         for name, why in self._flexible_ignored:
             self.log(f"  '{name}' is marked flexible, but is held fixed: {why}")
         if self.flexible:
@@ -1090,8 +1096,15 @@ class ToolpathPlanner:
                 if b.name not in anchors:
                     raise PlanningError(f"no reachable joint solution for '{b.name}'")
                 with self._span_clearance(a, b, anchors):
-                    pending[len(segments)] = self._plan_pair(
-                        a, b, anchors, deadline, final=index == len(pairs) - 1)
+                    if self.refine_only:
+                        before = pending.get(len(segments) - 1)
+                        lead = (before.legs[-1][1] if before is not None and before.legs
+                                and a.name in self.flexible else None)
+                        pending[len(segments)] = self._given_pair(
+                            a, b, anchors, final=index == len(pairs) - 1, lead=lead)
+                    else:
+                        pending[len(segments)] = self._plan_pair(
+                            a, b, anchors, deadline, final=index == len(pairs) - 1)
                 spent = deadline.spent
                 if self.treeview_all:
                     # Now, while the trees are still held: ``finally`` lets them go, and
@@ -1167,11 +1180,22 @@ class ToolpathPlanner:
             for name, why in held:
                 self.log(f"  flexible via '{name}' is held where it was placed: {why}")
             plans.append((group, ps, chains))
-        jobs = [(g, number) for g in range(len(plans))
+        # Refine only: a route is refined only where it runs through a flexible via, which
+        # is a chain of more than one leg.  Everything else is the move the manifest gave,
+        # and is assembled as it stands.
+        refined = [g for g, (_group, _ps, chains) in enumerate(plans)
+                   if not self.refine_only or any(len(c) > 1 for c in chains)]
+        jobs = [(g, number) for g in refined
                 for number in range(max(1, self.refine_attempts))]
+        if self.refine_only:
+            self.log(f"  refine only: refining the routes through a flexible via that can "
+                     f"move, {len(refined)} of {len(plans)} between fixed locators; the "
+                     f"rest stand as given, and there is no shortcut, which could only "
+                     f"reshape a move between two locators")
         if not jobs:
+            self._assemble_groups(segments, plans, jobs, [], anchors)
             return
-        refining = sum(len(group) for group, _ps, _c in plans)
+        refining = sum(len(plans[g][0]) for g in refined)
         # This ran on one thread whenever the stage trace was on, which --write-log turns
         # on by default, so the refinement was in practice never parallel.  The trace is
         # one file with no locking and a stage is one write per waypoint, so two
@@ -1180,12 +1204,12 @@ class ToolpathPlanner:
         # replays the buffers in submission order, as it already did for the log, so the
         # file a parallel run writes is the file a sequential one would have written.
         threads = parallel.threads(len(jobs))
-        joined = (f" as {len(plans)} route{'' if len(plans) == 1 else 's'} between fixed "
-                  f"locators" if len(plans) != refining else "")
+        joined = (f" as {len(refined)} route{'' if len(refined) == 1 else 's'} between "
+                  f"fixed locators" if len(refined) != refining else "")
         self.log(f"refining {refining} segment"
                  f"{'' if refining == 1 else 's'}{joined}: {len(jobs)} job"
                  f"{'' if len(jobs) == 1 else 's'} of up to "
-                 f"{self.relocate.limits_note(self.shortcut_seconds, self.polish_seconds)}"
+                 f"{self.relocate.limits_note(self._shortcut_seconds(), self.polish_seconds)}"
                  + (f", {threads} at once" if threads > 1 else ""))
         # **Every job gets its own cell, and it is cloned here, under that segment's own
         # margins.**  A segment is planned inside ``_clearance_for``, which sets the
@@ -1223,8 +1247,15 @@ class ToolpathPlanner:
             [attempt(g, number, view) for (g, number), view in zip(jobs, views)],
             threads, self.log)
         self.cell.absorb(*views)
+        self._assemble_groups(segments, plans, jobs, done, anchors)
 
-        # The quickest attempt per group, then assembled in segment order on this thread.
+    def _assemble_groups(self, segments: list[Segment], plans: list, jobs: list,
+                         done: list, anchors) -> None:
+        """Keep the quickest attempt per group and assemble every segment, in order.
+
+        A group with no attempt in ``jobs`` -- one refine-only leaves alone, or one whose
+        attempts all failed -- is assembled from the legs it was given.
+        """
         best: dict = {}
         for (g, _number), got in zip(jobs, done):
             if got is not None and (g not in best or got[0] < best[g][0]):
@@ -1313,6 +1344,16 @@ class ToolpathPlanner:
                 chains.append([(s, leg)])
         return chains, held
 
+    def _shortcut_seconds(self) -> float:
+        """The shortcut's budget, which refine-only spends nothing of.
+
+        Every waypoint inside a refine-only route is a flexible via, and a shortcut never
+        cuts past one, so all it could do is reshape a move between two locators -- a
+        change to the path as given, which is not what the mode is for.  0 skips the pass
+        outright rather than running it short.
+        """
+        return 0.0 if self.refine_only else self.shortcut_seconds
+
     def _refine_group(self, cell: Cell, ps: list["_Pending"], chains, number: int, log):
         """One attempt at one group: every route refined, and what the result costs.
 
@@ -1332,10 +1373,15 @@ class ToolpathPlanner:
         for c, chain in enumerate(chains):
             s0, l0 = chain[0]
             opening = ps[s0].legs[l0][1]
+            if self.refine_only and len(chain) == 1:
+                # A move between two locators neither of which can move here -- fixed, or
+                # a flexible via held where the gun changes -- so it stands as given.
+                out[s0][l0] = ps[s0].legs[l0]
+                continue
             with cell.gun_opening(opening):
                 got, chosen = _refine_chain(
                     cell, [ps[s].legs[leg][0] for s, leg in chain], zone=self.zone,
-                    shortcut_seconds=self.shortcut_seconds,
+                    shortcut_seconds=self._shortcut_seconds(),
                     polish_seconds=self.polish_seconds,
                     check_step=self.check_step, relocate=self.relocate,
                     opening=opening, stand_off=self.stand_off, gun=self.gun,
@@ -1700,6 +1746,59 @@ class ToolpathPlanner:
         return _Pending(a=a, b=b, final=final, qa=qa, qb=qb, legs=legs,
                         raw_legs=raw_legs, phases=phases, raw_phases=raw_phases,
                         weld_phase=weld_phase)
+
+    def _given_pair(self, a: Locator, b: Locator, anchors, final: bool = False,
+                    lead: float | None = None) -> "_Pending":
+        """One segment as the manifest gives it, for ``planning.refine_only``: no search.
+
+        The route is the single move from one locator to the next, split by motion type
+        exactly as a searched route is, so a path this program wrote and the study read
+        back is flown as it was written.  The move has to be clear, and it is checked as a
+        finished route is (``_verify_runs``) at each gun opening in turn:
+
+        * ``lead``, the opening the leg arriving at ``a`` was flown at, where ``a`` is a
+          flexible via -- a route through a flexible via is only refined as one where the
+          gun holds through it, so continuing at the same opening is what lets it move;
+        * the opening ``a`` leaves at, then the one ``b`` is placed at, as a search
+          offers them.
+
+        A move clear at none of them fails the segment as a failed search would, and the
+        log says what blocked it at each opening.
+
+        Call inside the segment's clearance context, as ``_plan_pair`` is.
+        """
+        qa, qb = anchors[a.name], anchors[b.name]
+        leave_open, arrive_open = self._leave_opening(a), self._arrive_opening(b)
+        phases: list[Phase] = []
+        # The weld this segment leaves, as _plan_pair builds it; _assemble corrects its
+        # opening to the one the move is flown at.
+        if a.is_weld:
+            phases.append(Phase("weld", LIN, [qa], leave_open, True))
+        raw_phases: list[Phase] = list(phases) if self.keep_unrefined else []
+        weld_phase = phases[-1] if a.is_weld else None
+
+        tried: list[float] = []
+        for opening in (lead, *self._transit_openings(a, b, leave_open, arrive_open)):
+            if opening is None or any(_same_opening(opening, t) for t in tried):
+                continue
+            tried.append(float(opening))
+        faults = []
+        for opening in tried:
+            with self.cell.gun_opening(opening):
+                model = MotionModel(self.cell, max_step=self.check_step, zone=self.zone)
+                runs = _split_runs(model, [qa, qb])
+                try:
+                    _verify_runs(model, runs, "the move as given")
+                except PlanningError as exc:
+                    faults.append(f"at {opening:g} mm, {exc}")
+                    continue
+            if faults:
+                self.log(f"    flying it at {opening:g} mm: " + "; ".join(faults))
+            return _Pending(a=a, b=b, final=final, qa=qa, qb=qb, legs=[(runs, opening)],
+                            raw_legs=[[qa, qb]] if self.keep_unrefined else None,
+                            phases=phases, raw_phases=raw_phases, weld_phase=weld_phase)
+        raise PlanningError(f"refine only, so not searched: the move from '{a.name}' to "
+                            f"'{b.name}' is blocked " + "; ".join(faults))
 
     def _assemble(self, p: "_Pending", legs: list) -> tuple[list[Phase], list[Phase]]:
         """Turn one segment's refined legs into the phases that ship, and check them.

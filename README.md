@@ -251,9 +251,9 @@ locators are always fixed, even if they are marked flexible; the run log names e
 marking it ignores.
 
 Each segment is still searched from one locator to the next, so a flexible via is still
-placed and searched to. The refinement runs from one fixed locator to the next instead. The segments meeting at a flexible via
-are refined as one route with the via kept in it, and then cut back into segments at
-wherever the via ended up. So the output still has one segment per pair of locators, and
+placed and searched to. The refinement runs from one fixed locator to the next instead.
+The segments meeting at a flexible via are refined as one route with the via kept in it,
+and then cut back into segments at wherever the via ended up. So the output still has one segment per pair of locators, and
 the two either side of a flexible via still meet.
 
 What each pass does with a flexible via:
@@ -290,6 +290,34 @@ via before the fixed locator after it, so a via is first placed against `--weld-
 the same figure a weld is placed against. Once every locator is placed, each flexible via
 is checked against the earned margin. A via that falls short of it is placed again against
 that margin, and the run logs it.
+
+### Refining without a search
+
+`"refine_only": true` in the manifest's `planning` block turns the path search off. It is
+for a path that already exists, such as one this program wrote and the study read back:
+
+```json
+"planning": { "contact_ok_distance_mm": 16, "refine_only": true }
+```
+
+Every locator is still placed. Each segment is then the single move from one locator to the
+next, split into joint and linear moves exactly as a searched route is. The move has to be
+collision free. It is checked at these gun openings, in order, and flown at the first that
+is clear:
+
+1. the opening the previous leg was flown at, where the segment starts at a flexible via,
+   so that the gun need not change there
+2. the opening the segment's first locator leaves at
+3. the opening its second locator was placed at
+
+A move that is blocked at all of them fails its segment, and the log says what blocked it
+at each opening.
+
+The refinement then runs from one fixed locator to the next as usual, but only on routes
+that pass through a flexible via that can move. Every other move stands as given. The
+shortcut pass is skipped: it never cuts past a flexible via, so all it could do is reshape
+a move between two locators. So the only waypoints a refine-only run changes are the
+flexible vias.
 
 ## Choosing a joint solution for a locator
 
