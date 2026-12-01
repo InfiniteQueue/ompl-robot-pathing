@@ -1444,6 +1444,9 @@ def _run(args: argparse.Namespace, directory: str) -> int:
 
     log(f"loaded manifest: {len(man.locators)} locators, "
         f"{len(man.static_objects)} static objects, units={man.units}")
+    for shared, names in manifest_mod.duplicate_ids(man).items():
+        log(f"! locator id {shared} is given to {len(names)} locators "
+            f"({', '.join(names)}), so locator_id in the output cannot tell them apart")
 
     moved = manifest_mod.shift_weld_locators(man, args.weld_shift_mm)
     if moved:

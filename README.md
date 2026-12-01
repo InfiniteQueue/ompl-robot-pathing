@@ -159,7 +159,8 @@ current studies split the gun into a body and a moving tip, which Path 1's cache
 ## Output format
 
 The schema is the one `TesseractWaypoints.vb` deserialises. Only members that file
-declares are written.
+declares are written, plus `locator_id`, which the `.vb` has to declare before it can read
+it.
 
 ```jsonc
 {
@@ -184,7 +185,8 @@ declares are written.
        "time": 0.0,             // seconds from the start of this phase
        "motion": "PTP",         // repeated from the phase, for flat waypoint lists
        "gun_opening_mm": 0.0,   // likewise
-       "is_weld": false         // true on the one waypoint standing on a weld's imported pose
+       "is_weld": false,        // true on the one waypoint standing on a weld's imported pose
+       "locator_id": null       // the manifest's id for the locator this stands on, if any
       }
      ]
     }
@@ -223,6 +225,21 @@ robot through the transit, the move is split and the gun changes at the join, wh
 robot is stationary. The consumer has to drive the gun to each phase's `gun_opening_mm`
 before executing that phase, which was already implied by the schema carrying one opening
 per phase.
+
+`locator_id` matches output waypoints back to the manifest's locators. A locator can carry
+an `"id"` in the manifest, and it can be any JSON value. That value is copied to every
+waypoint that stands on the locator; every other waypoint gets `null`. So when the
+refinement moves a [flexible via](#flexible-vias), the waypoints it ends up on still carry
+its `id`. The waypoints standing on a locator are:
+
+* **a via:** the last waypoint of the segment arriving at it, and the first waypoint of the
+  segment leaving it. Both are the same state.
+* **a weld:** its `weld` phase, the waypoint `is_weld` marks. The transit arriving at a
+  weld ends on the stand-off, which is not the weld, so it gets `null`. With
+  `--weld-shift-mm 0` there is no stand-off, and that transit's last waypoint is the weld.
+
+A failed segment has no waypoints, so the locators at its ends appear only in the segments
+either side, if those planned. The run warns at load if two locators share an id.
 
 `time` comes from the velocity profile described below, reset to zero at the start of each
 phase. It is a plausible schedule for the consumer to read, not a controller-verified one.

@@ -101,6 +101,11 @@ class Locator:
     gun_opening_leave: float | None     # mm, None where the study named none
     pose_world_import: np.ndarray | None = None   # set when pose_world has been shifted
     is_flexible: bool = False       # as declared; see flexible_locators
+    # The study's own identifier, passed through untouched to ``locator_id`` on the
+    # waypoints that stand on this locator in the output -- which is how a flexible via
+    # the refinement moved is matched back to the one it came from.  Whatever JSON value
+    # the manifest gave (string or number); None where it gave none.
+    id: Any = None
 
     @property
     def export_pose(self) -> np.ndarray:
@@ -280,6 +285,20 @@ def shift_weld_locators(man: Manifest, distance: float) -> int:
     return moved
 
 
+def duplicate_ids(man: Manifest) -> dict[str, list[str]]:
+    """Locator ids given to more than one locator, as JSON text, with the names sharing each.
+
+    An id is only any use for matching if it names one locator, so the run warns of these
+    rather than writing output that matches two vias to one.  Ids compare as JSON text, so
+    ``1`` and ``"1"`` are different ids and any JSON value can be one.
+    """
+    seen: dict[str, list[str]] = {}
+    for loc in man.locators:
+        if loc.id is not None:
+            seen.setdefault(json.dumps(loc.id, sort_keys=True), []).append(loc.name)
+    return {key: names for key, names in seen.items() if len(names) > 1}
+
+
 def flexible_locators(man: Manifest) -> tuple[set[str], list[tuple[str, str]]]:
     """Which locators the refinement may move, and the declarations it is ignoring.
 
@@ -375,6 +394,7 @@ def load(directory: str) -> Manifest:
                 gun_opening_arrive=_opening(l.get("gun_opening_arrive")),
                 gun_opening_leave=_opening(l.get("gun_opening_leave")),
                 is_flexible=bool(l.get("is_flexible", False)),
+                id=l.get("id"),
             )
             for l in raw.get("locators", [])
         ],
