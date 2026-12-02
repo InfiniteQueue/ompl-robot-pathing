@@ -883,6 +883,7 @@ def polish(model: "MotionModel", path: list[np.ndarray], *, time_budget: float =
            rng: np.random.Generator | None = None,
            relocate: Relocation | None = None,
            keep: list[int] | None = None,
+           holds: list | None = None,
            log=None) -> list[np.ndarray]:
     """Remove and relocate waypoints of the reduced path, judged on penalised time.
 
@@ -924,12 +925,14 @@ def polish(model: "MotionModel", path: list[np.ndarray], *, time_budget: float =
     ``keep`` are waypoints that may be relocated but never removed -- flexible vias -- and
     it is rewritten in place to where they stand in the route returned.  They are drawn
     for relocation like any other interior waypoint, and this is the one pass that moves
-    them.
+    them.  ``holds`` is a test per kept point, or ``None``: a relocation of one that fails
+    it is not offered, which keeps a via taught a configuration in it.
     """
     keep = keep if keep is not None else []
     if len(path) < 3 or time_budget <= 0:
         return [np.asarray(p, dtype=float).copy() for p in path]
     kept = list(keep)
+    holds = list(holds or [])
 
     cell = model.cell
     rng = rng or np.random.default_rng(1)
@@ -1015,6 +1018,10 @@ def polish(model: "MotionModel", path: list[np.ndarray], *, time_budget: float =
                             cell.lower, cell.upper)
         if not cell.within_limits(candidate) or cell.in_stop_band(candidate):
             continue
+        if k in kept:
+            i = kept.index(k)
+            if i < len(holds) and holds[i] is not None and not holds[i](candidate):
+                continue
         # Unpenalised time is a lower bound on penalised time, so this rejects most
         # candidates before paying for a collision check or a clearance query.  It has to
         # be ``bound_time`` rather than ``move_time`` to keep that promise: the latter
@@ -1076,7 +1083,8 @@ STOP_BAND_NUDGES_DEG = (0.5, 5.0, 15.0)
 
 
 def clear_stop_band(model: "MotionModel", path: list[np.ndarray],
-                    log=None, keep: list[int] | None = None) -> list[np.ndarray]:
+                    log=None, keep: list[int] | None = None,
+                    holds: list | None = None) -> list[np.ndarray]:
     """Take every interior waypoint out of the joint 5 stop band, or refuse the route.
 
     The band constrains where the robot may **stop**, not where it may travel, so the
@@ -1100,7 +1108,9 @@ def clear_stop_band(model: "MotionModel", path: list[np.ndarray],
     returned.  One in the band may be nudged but not removed, and where it cannot be
     nudged it stays where it is rather than refusing the route: as a fixed locator it would
     have been an end, which this pass leaves alone, and being flexible should not make a
-    route worse off than that.
+    route worse off than that.  ``holds`` is a test per kept point, or ``None``, and a
+    nudge of one that fails it is not offered -- a via taught a configuration stays in it,
+    and in the band if no nudge keeps it there.
     """
     keep = keep if keep is not None else []
     cell = model.cell
@@ -1108,6 +1118,7 @@ def clear_stop_band(model: "MotionModel", path: list[np.ndarray],
         return path
     pts = [np.asarray(p, dtype=float).copy() for p in path]
     kept = list(keep)
+    holds = list(holds or [])
     removed = nudged = held = 0
     k = 1
     while k < len(pts) - 1:
@@ -1117,6 +1128,10 @@ def clear_stop_band(model: "MotionModel", path: list[np.ndarray],
             continue
         a, b = pts[k - 1], pts[k + 1]
         fa, fb = model.penalty_factor(a), model.penalty_factor(b)
+        hold = None
+        if k in kept:
+            i = kept.index(k)
+            hold = holds[i] if i < len(holds) else None
         options = []                            # (cost, replacement or None to remove)
         if k not in kept and not model.refuses(a, b, [q]):
             direct = model.check_and_cost(a, b, fa=fa, fb=fb, stops=True)
@@ -1131,6 +1146,8 @@ def clear_stop_band(model: "MotionModel", path: list[np.ndarray],
                                                      + np.deg2rad(extra))
                 if not cell.within_limits(candidate):
                     break                       # further out on this side is no better
+                if hold is not None and not hold(candidate):
+                    continue
                 if (model.refuses(a, candidate, [q])
                         or model.refuses(candidate, b, [q])):
                     continue
@@ -1441,6 +1458,7 @@ def _refine(model: "MotionModel", path: list[np.ndarray], *, shortcut_seconds: f
             check_step: float | None = None,
             deadline: "Deadline | None" = None, seed: int = 0,
             keep: list[int] | None = None,
+            holds: list | None = None,
             log=print) -> tuple[list[np.ndarray], float | None]:
     """The whole post-processing chain, in the order the passes need to run.
 
@@ -1463,7 +1481,9 @@ def _refine(model: "MotionModel", path: list[np.ndarray], *, shortcut_seconds: f
     ``keep`` are waypoints of ``path`` that every pass must leave in the route -- the
     flexible vias of a route joined across them -- and it is rewritten in place to where
     they stand in the route returned.  ``polish`` may relocate them and the stand-off may
-    back them off with the rest; nothing may delete them.
+    back them off with the rest; nothing may delete them.  ``holds`` runs alongside it, one
+    test or ``None`` per kept point, which the passes that move a kept point respect --
+    see ``_refine_chain``.
     """
     keep = keep if keep is not None else []
     if shortcut_seconds <= 0 and polish_seconds <= 0:
@@ -1511,10 +1531,11 @@ def _refine(model: "MotionModel", path: list[np.ndarray], *, shortcut_seconds: f
             model = fresh
         stagetrace.stage("stand off", model, reduced)
     polished = polish(model, reduced, time_budget=polish_seconds, relocate=relocate,
-                      rng=np.random.default_rng(seed + 1), keep=keep, log=log)
+                      rng=np.random.default_rng(seed + 1), keep=keep, holds=holds,
+                      log=log)
     stagetrace.stage("polish", model, polished)
     # Outside the budgets on purpose: a route refined with none still ships its stops.
-    cleared = clear_stop_band(model, polished, log=log, keep=keep)
+    cleared = clear_stop_band(model, polished, log=log, keep=keep, holds=holds)
     stagetrace.stage("stop band", model, cleared)
     if log and model.overreach_refusals:
         log(f"      {model.overreach_refusals} replacements refused for starting linear "
@@ -4719,6 +4740,7 @@ def _refine_chain(cell: Cell, pieces: list[list[Run]], *, zone: "LinearZone | No
                   gun: "GunPreference | None" = None,
                   deadline: "Deadline | None" = None, seed: int = 0,
                   names: list[str] | None = None,
+                  holds: list | None = None,
                   log=print) -> tuple[list[list[Run]], float | None]:
     """Refine consecutive legs as one route, and cut it back into legs where they met.
 
@@ -4734,6 +4756,12 @@ def _refine_chain(cell: Cell, pieces: list[list[Run]], *, zone: "LinearZone | No
     a join where the gun changes is a fixed point, and the caller's to leave unjoined.
 
     ``names`` labels the joins, for the stage trace.
+
+    ``holds`` is one entry per join, ``None`` or a test a state at that join must pass:
+    a flexible via taught a configuration may move, but only within it.  ``polish`` and
+    ``clear_stop_band`` refuse a move of the join that fails it, and the refined route is
+    checked here too, so a pass that moved one some other way fails the attempt and the
+    route it had stands.
     """
     pts = _flatten(pieces[0])
     keep: list[int] = []
@@ -4754,7 +4782,13 @@ def _refine_chain(cell: Cell, pieces: list[list[Run]], *, zone: "LinearZone | No
                               polish_seconds=polish_seconds, relocate=relocate,
                               opening=opening, stand_off=stand_off, gun=gun,
                               check_step=check_step, deadline=deadline, seed=seed,
-                              keep=keep, log=log)
+                              keep=keep, holds=holds, log=log)
+    for i, k in enumerate(keep):
+        test = holds[i] if holds and i < len(holds) else None
+        if test is not None and not test(refined[k]):
+            label = names[i] if names and i < len(names) else f"join {i + 1}"
+            raise PlanningError(f"the refinement moved flexible via '{label}' out of its "
+                                f"taught configuration")
     if not _same_opening(chosen, opening):
         # The stand-off moved the gun and left it there; the split and the verification
         # have to read the leg at the opening it will be flown at, not the one it was

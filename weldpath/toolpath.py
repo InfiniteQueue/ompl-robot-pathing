@@ -25,6 +25,7 @@ from . import stagetrace
 from . import treetrace
 from .cell import PROBE_EPSILON_MM, STOP_BAND_JOINT, Cell
 from .manifest import Locator, Manifest, flexible_locators
+from .configuration import ArmBranches, Taught, taught as taught_configuration
 from .cartesian import CartesianBudget
 from .jointtree import JointBudget
 from .fallback import FallbackFinder
@@ -43,6 +44,13 @@ from .planning import (DEFAULT_FINISH_ATTEMPTS, LIN, PTP, Deadline, LinearZone,
 # and one much finer would pay for a cut well past the point the refusal is answered.  The
 # hull shrinks with every step, so this converges on its own and the floor is what stops it.
 RECUT_FRACTION = 0.5
+
+# How far a taught configuration's joint values may put the tool from the location they
+# were solved for before the run says they do not describe it.  The study's robot and this
+# cell's agree to about 0.1 mm on Path 1, so these are loose against that and tight against
+# joint values that belong to some other pose.
+TAUGHT_MISMATCH_MM = 1.0
+TAUGHT_MISMATCH_DEG = 0.5
 
 
 def _mm(opening: float | None) -> str:
@@ -467,6 +475,24 @@ class ToolpathPlanner:
                                                                   self.flexible)
         # No path search: see _given_pair.
         self.refine_only = bool(man.refine_only)
+        # Locators taught a configuration, and what holding each to it means -- or, as a
+        # string, why it cannot be, which fails it at placement.  See _solve.
+        self.arm: ArmBranches | None = None
+        self.taught: dict[str, Taught | str] = {}
+        configured = [loc for loc in man.locators if loc.configuration is not None]
+        if configured:
+            try:
+                self.arm = ArmBranches(cell, man)
+            except ValueError as exc:
+                for loc in configured:
+                    self.taught[loc.name] = f"its configuration cannot be read: {exc}"
+            else:
+                for loc in configured:
+                    try:
+                        self.taught[loc.name] = taught_configuration(
+                            loc, self.arm, cell, cell.joint_names)
+                    except ValueError as exc:
+                        self.taught[loc.name] = str(exc)
         # How far each flexible via ended up from where it was placed, in mm and degrees,
         # filled in by _refine_pending for the ones that moved.
         self.flexible_moves: dict[str, tuple[float, float]] = {}
@@ -748,13 +774,16 @@ class ToolpathPlanner:
         blocking pair and its depth turns a modelling artefact into something obvious,
         since convex hulls over-report contact badly on the C-shaped castings here.
         """
-        q = self.cell.solve_pose(loc.pose_world, [seed, self.start_q],
-                                 require_collision_free=False)
+        q = self._solve(loc, loc.pose_world, seed, require_collision_free=False,
+                        avoid_stop_band=False)
         # Measured off this pose rather than a third solve of its own: the collision-free
         # solve returned nothing to measure, and this is the same pose the pair below is
         # named from, so the two lines describe one state.
         self._report_clearance(loc, q, opening, placed=False)
         if q is None:
+            if loc.name in self.taught:
+                return ("no inverse-kinematics solution inside the joint limits in its "
+                        "taught configuration")
             return "no inverse-kinematics solution inside the joint limits"
         hits = self.cell.contacts(q)
         if not hits:
@@ -798,6 +827,35 @@ class ToolpathPlanner:
             self.log(f"      could not write the blocking geometry: "
                      f"{type(exc).__name__}: {exc}")
 
+    def _solve(self, loc: Locator, pose: np.ndarray, seed: np.ndarray,
+               require_collision_free: bool = True,
+               avoid_stop_band: bool = True) -> np.ndarray | None:
+        """A joint state standing ``loc``'s robot at ``pose``, or None.
+
+        The one inverse-kinematics call every placement goes through -- the locator's own
+        pose, each stand-off and each gun opening tried, and the diagnosis of a refusal.
+
+        A locator with no configuration is solved as it always was: nearest the seed and
+        the start state, scattered seeds exposing the other branches.  **One taught a
+        configuration is solved from its taught joint values alone**, with no scattered
+        seeds, and the answer is kept only if it is in the configuration -- see
+        :mod:`weldpath.configuration`.  A pose has one solution per configuration, so
+        there is no other to fall back on: if that one is blocked the locator is, which is
+        the study's to answer, and offering a different arm instead would be ignoring it.
+        """
+        held = self.taught.get(loc.name)
+        if held is None:
+            return self.cell.solve_pose(pose, [seed, self.start_q],
+                                        require_collision_free=require_collision_free,
+                                        avoid_stop_band=avoid_stop_band)
+        if isinstance(held, str):
+            return None
+        q = self.cell.solve_pose(pose, [held.q], require_collision_free=require_collision_free,
+                                 branch_seeds=0, avoid_stop_band=avoid_stop_band)
+        if q is None or not held.holds(self.arm, self.cell, q):
+            return None
+        return q
+
     def _solve_locator(self, loc: Locator, seed: np.ndarray,
                        anchors: dict | None = None) -> tuple[np.ndarray, float]:
         """Joint solution for a locator, plus the gun opening it was reached at.
@@ -807,6 +865,10 @@ class ToolpathPlanner:
         states placed so far, which a flexible via between welds earns its margin from;
         without them it gets the weld rule's declared figure, as a weld itself does.
         """
+        held = self.taught.get(loc.name)
+        if isinstance(held, str):
+            raise PlanningError(f"cannot place the robot at locator '{loc.name}' in its "
+                                f"taught configuration -- {held}")
         problems = []
         # Snapshot: an inner stand-off sweep replaces ``pose_world`` on success, and the
         # opening search has to start from the stand-off the study asked for rather than
@@ -815,8 +877,7 @@ class ToolpathPlanner:
         for opening in self._locator_openings(loc):
             with self._span_clearance(loc, loc, anchors, quiet=True), \
                     self.cell.gun_opening(opening):
-                q = self.cell.solve_pose(loc.pose_world, [seed, self.start_q],
-                                         avoid_stop_band=True)
+                q = self._solve(loc, loc.pose_world, seed)
                 searched = ""
                 if q is None and self.stand_off_search and loc.pose_world_import is not None:
                     q, searched = self._search_stand_off(loc, seed)
@@ -900,8 +961,7 @@ class ToolpathPlanner:
             return P
 
         def measure(d: float):
-            q = self.cell.solve_pose(pose_at(d), [seed, self.start_q],
-                                     avoid_stop_band=True)
+            q = self._solve(loc, pose_at(d), seed)
             return q, (-np.inf if q is None else self.cell.clearance_mm(q))
 
         # The full shift has just failed, so it bounds the sweep without being solved again.
@@ -949,8 +1009,7 @@ class ToolpathPlanner:
 
         def measure(o: float):
             with self.cell.gun_opening(o):
-                q = self.cell.solve_pose(loc.pose_world, [seed, self.start_q],
-                                         avoid_stop_band=True)
+                q = self._solve(loc, loc.pose_world, seed)
                 return q, (-np.inf if q is None else self.cell.clearance_mm(q))
 
         found = _scan_for_clear(0.0, widest, scan=self.opening_scan_mm,
@@ -1057,6 +1116,24 @@ class ToolpathPlanner:
                      "the routes through flexible vias are refined")
         for name, why in self._flexible_ignored:
             self.log(f"  '{name}' is marked flexible, but is held fixed: {why}")
+        for loc in locators:
+            held = self.taught.get(loc.name)
+            if isinstance(held, Taught):
+                self.log(f"  '{loc.name}' is held to its taught configuration: the "
+                         f"{held.describe()} of the joint values the study solves it to")
+                # Those values are meant to stand the robot on the locator.  Where they do
+                # not, the study and this cell disagree about the robot or the location,
+                # and a refusal to place it will be that rather than the geometry.
+                at = self.cell.pose_mm(held.q)
+                mm = float(np.linalg.norm(at[:3, 3] - loc.export_pose[:3, 3]))
+                deg = float(np.rad2deg(rotation_angle(at, loc.export_pose)))
+                if mm > TAUGHT_MISMATCH_MM or deg > TAUGHT_MISMATCH_DEG:
+                    self.log(f"    ! its joint values put the tool {mm:.1f} mm and "
+                             f"{deg:.1f} deg from the location, so they do not describe "
+                             f"it: placing it in their configuration may find nothing")
+            elif held is not None:
+                self.log(f"  ! '{loc.name}' has a taught configuration it cannot be held "
+                         f"to, so it will not be placed: {held}")
         if self.flexible:
             names = [loc.name for loc in locators if loc.name in self.flexible]
             self.log(f"  {len(names)} flexible via{'' if len(names) == 1 else 's'}, "
@@ -1344,6 +1421,15 @@ class ToolpathPlanner:
                 chains.append([(s, leg)])
         return chains, held
 
+    def _hold(self, cell: Cell, loc: Locator):
+        """The test a flexible via's state must pass to stay in its taught configuration,
+        read through ``cell`` -- the refinement's own worker -- or None where it has none."""
+        held = self.taught.get(loc.name)
+        if not isinstance(held, Taught):
+            return None
+        arm = self.arm
+        return lambda q: held.holds(arm, cell, q)
+
     def _shortcut_seconds(self) -> float:
         """The shortcut's budget, which refine-only spends nothing of.
 
@@ -1386,7 +1472,8 @@ class ToolpathPlanner:
                     check_step=self.check_step, relocate=self.relocate,
                     opening=opening, stand_off=self.stand_off, gun=self.gun,
                     seed=number * _ATTEMPT_SEED_STRIDE + c,
-                    names=[ps[s].a.name for s, _leg in chain[1:]], log=log)
+                    names=[ps[s].a.name for s, _leg in chain[1:]],
+                    holds=[self._hold(cell, ps[s].a) for s, _leg in chain[1:]], log=log)
             for (s, leg), runs in zip(chain, got):
                 out[s][leg] = (runs, chosen)
         model = MotionModel(cell, max_step=self.check_step, zone=self.zone)

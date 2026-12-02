@@ -353,6 +353,54 @@ KDL's solver is local and returns one solution per seed, so scattered extra seed
 to expose the other arm configurations rather than only the branch nearest the previous
 locator.
 
+All of that applies only to a locator the study taught no configuration.
+
+### A taught configuration
+
+A locator can carry the robot configuration taught on it in the study, under
+`configuration`:
+
+```json
+"configuration": {
+  "overhead": "no_overhead",
+  "joints": [{"state": "positive", "turn": 0}, {"state": "irrelevant"}, ...],
+  "joint_values": {"robot_j1": 0.964, "robot_j2": -0.473, ...}
+}
+```
+
+`overhead` and `joints` are Process Simulate's flags. `joint_values` is the pose Process
+Simulate solves the location to in that configuration, in `start_state`'s units and
+registers. Such a locator is placed in that configuration and kept in it:
+
+* **Placement** solves from the taught joint values alone, with no scattered seeds, and
+  keeps the answer only if it is in the configuration. The same holds for every
+  stand-off and gun opening tried. A pose has one solution per configuration, so if that
+  solution is blocked the locator fails; it is never placed in another configuration.
+* **The refinement** may move a flexible via that has a configuration, but only within
+  it. Polish doesn't offer a relocation that leaves it, the stop-band pass doesn't offer a
+  nudge that does, and a refined route that has left it anyway is refused.
+
+The flags aren't read as a rule: what each one means is Process Simulate's own convention.
+The configuration is read off the taught joint values instead, as four things. Each is
+measured on the robot's geometry, from the manifest's joint axes:
+
+| part | what it is | where it changes | held when |
+|---|---|---|---|
+| shoulder | which side of the J1 axis the wrist centre is on | the wrist passes over J1 | `overhead` or J1's state is not `irrelevant` |
+| elbow | which way the arm is bent at J3 | the arm is straight | J3's state is not `irrelevant` |
+| wrist | which way J5 has turned the wrist | the J4 and J6 axes line up | J5's state is not `irrelevant` |
+| turns | which 2π turn a joint is on | the joint passes ±180° | that joint has a `turn` |
+
+A part whose flags are all `irrelevant` is left free. So is a part the taught pose sits
+exactly on the singularity of, since it has no side there; the run log says so.
+
+A configuration with no `joint_values` means Process Simulate could not reach the location
+in it. There is then nothing to read the configuration from, and no solution in it to use,
+so the locator is not placed. The run log names every locator held to a configuration, and
+what is held for each. It warns where a configuration's joint values put the tool more
+than 1 mm or 0.5° from the location they were solved for: they then describe some other
+pose, and the locator may not place.
+
 ## Shortening the route between locators
 
 ### Choosing which solution to optimise

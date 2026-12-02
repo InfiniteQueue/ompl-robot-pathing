@@ -79,6 +79,25 @@ class StaticObject:
 
 
 @dataclass
+class Configuration:
+    """The robot configuration taught on a location in the study.
+
+    ``overhead`` and ``joints`` are Process Simulate's flags as it lists them: "overhead",
+    "no_overhead" or "irrelevant", and per joint in joint order a state ("positive",
+    "negative", "irrelevant") and a turn, None where it says nothing.  ``joint_values`` is
+    the robot pose Process Simulate solves the location to in this configuration, by joint
+    name in ``start_state``'s registers and units -- the arm's own joints only.  None where
+    the robot cannot reach the location in it.
+
+    What the planner holds is the arm branch of ``joint_values``, read geometrically --
+    see :mod:`weldpath.configuration` -- with the flags deciding which parts of it matter.
+    """
+    overhead: str
+    joints: list[tuple[str, int | None]]
+    joint_values: dict[str, float] | None
+
+
+@dataclass
 class Locator:
     """An ordered stop on the tour, and the gun state it is reached and left in.
 
@@ -106,6 +125,9 @@ class Locator:
     # the refinement moved is matched back to the one it came from.  Whatever JSON value
     # the manifest gave (string or number); None where it gave none.
     id: Any = None
+    # The configuration taught on the location, which the planner places it in and the
+    # refinement keeps it in; None where the study taught none.
+    configuration: Configuration | None = None
 
     @property
     def export_pose(self) -> np.ndarray:
@@ -344,6 +366,20 @@ def _mat(v: Any) -> np.ndarray:
     return np.array(v, dtype=np.float64)
 
 
+def _configuration(c: Any) -> Configuration | None:
+    """A locator's ``configuration`` block, or None where it has none."""
+    if not c:
+        return None
+    joints = [(str(j.get("state", "irrelevant")),
+               None if j.get("turn") is None else int(j["turn"]))
+              for j in c.get("joints", [])]
+    values = c.get("joint_values")
+    return Configuration(
+        overhead=str(c.get("overhead", "irrelevant")),
+        joints=joints,
+        joint_values=None if not values else {str(k): float(v) for k, v in values.items()})
+
+
 def load(directory: str) -> Manifest:
     path = os.path.join(directory, MANIFEST_NAME)
     if not os.path.isfile(path):
@@ -395,6 +431,7 @@ def load(directory: str) -> Manifest:
                 gun_opening_leave=_opening(l.get("gun_opening_leave")),
                 is_flexible=bool(l.get("is_flexible", False)),
                 id=l.get("id"),
+                configuration=_configuration(l.get("configuration")),
             )
             for l in raw.get("locators", [])
         ],
