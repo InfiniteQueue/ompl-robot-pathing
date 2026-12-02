@@ -51,9 +51,8 @@ The generated directories are safe to delete; they are rebuilt on the next run.
    offending pairs and their overlaps.
 4. **Planning** (`planning.py`, `cartesian.py`, `toolpath.py`, `fallback/`). Each transit
    is solved whole. A direct joint move is taken where one is clear; otherwise two
-   searches run and the cheaper of everything they find ships -- the sampling planner
-   (`weldpath.jointtree` by default, OMPL with `--joint-tree false`), keeping the best of
-   several runs, and a Cartesian-space tree whose edges are straight tool moves (only
+   searches run and the cheaper of everything they find ships -- the joint-space tree
+   (`weldpath.jointtree`), keeping the best of several runs, and a Cartesian-space tree whose edges are straight tool moves (only
    while the near-panel band is on). Where that finds nothing, the transit is retried as
    a detour: `w1 -> f1 -> f2 -> w2`, through one fallback pose per end, searched for that
    transit. The gun opening is chosen by the search rather than ahead of it: phase
@@ -88,7 +87,7 @@ make the difference between planning working and not working at all:
   coarser regions, so a pair that trips is re-measured before it is believed — at the start
   pose and at every input waypoint, as the collision-matrix step above describes.
 * **Raw meshes are far too slow.** Checking the CAD meshes as concave geometry costs
-  ~708 ms per discrete collision check, so the sampling planner exhausts its time budget
+  ~708 ms per discrete collision check, so a search exhausts its time budget
   having explored almost nothing. Convex geometry costs 1–2 ms.
 * **One convex hull per link is wrong.** The weld gun is C-shaped; a single hull fills
   the throat the panel has to sit in, so every weld would report a collision. The OBJs
@@ -405,8 +404,8 @@ pose, and the locator may not place.
 
 ### Choosing which solution to optimise
 
-RRTConnect returns whichever route it stumbles on first, and which side of a fixture that
-lands on is luck. Nothing downstream can correct it: cutting and relocation reshape a route
+The joint tree returns whichever route it stumbles on first, and which side of a fixture
+that lands on is luck. Nothing downstream can correct it: cutting and relocation reshape a route
 but cannot move it into a different homotopy class, so whichever one arrives is the one that
 ships. `--phase-one-runs` therefore samples several solutions per transit and keeps the one
 with the lowest penalised cost before handing it to the optimiser.
@@ -443,35 +442,14 @@ way, and chasing all of them would spend the segment proving it.
 
 ### How long each run may search
 
-`--phase-one-solve-seconds` caps a single solve. It matters independently of the run count:
-restarting
-throws away the search tree, so a transit through a genuinely tight gap is better served by
-one long run than by several short ones. On the sample study the `via9 -> via10` direct
-transit never once solved at the 5 s default and always fell back to a two-leg route through
-the start pose; at 20 s it solves directly.
+`--phase-one-samples` caps a single run by how many samples it draws, so a run given up has
+made the same attempt on any machine and under any load; only `--segment-minutes` bounds its
+time. `--phase-one-samples 0` caps it by `--phase-one-solve-seconds` instead. It matters
+independently of the run count: restarting throws away the search tree, so a transit through
+a genuinely tight gap is better served by one long run than by several short ones.
 
-| per-run seconds | wall clock | solved? |
-| --- | --- | --- |
-| 5 | 6.25 s | no |
-| 12 | 13.80 s | no |
-| 20 | 20.40 s | **yes** |
-
-Budget for it multiplying: worst case is `--phase-one-solve-seconds x --phase-one-runs` per
+Budget for it multiplying: worst case is one run's length times `--phase-one-runs` per
 transit, and per gun opening for the Cartesian tree.
-
-> **This one reaches past the bindings.** Tesseract's `OMPLSolverConfig` is not wrapped by
-> `tesseract_robotics` — `profile.solver_config` comes back as a bare `SwigPyObject` with no
-> members exposed, and the module defines no constructor, accessor or factory for the type,
-> so `planning_time` cannot be set through any supported call. (`OMPLMotionPlanner.terminate()`
-> exists, but only ever *shortens* a solve, and the binding warns it is unimplemented.) The
-> value is therefore written straight into the C++ struct. To earn that, the code does not
-> trust a hard-coded offset: it scans for the documented default layout — `planning_time`
-> immediately followed by `max_solutions=10`, `simplify=false`, `optimize=true` — refuses to
-> write unless exactly one candidate matches, and reads the value back afterwards. A build
-> that reorders the struct or changes its defaults produces no match, so it declines and
-> warns rather than corrupting a neighbouring field. A run asked for exactly Tesseract's
-> own 5 s touches nothing; the defaults here (30 s, and 240 s for phase two) always write
-> it. All of this is OMPL's: the joint tree, the default, keeps its own clock.
 
 Every phase-one run is spent whether or not earlier ones solved, and the cheapest solution
 of the set is kept. Each run is a full solve of several seconds, so this is the most
@@ -494,8 +472,8 @@ is unchanged by subdivision and so does not depend on how finely a solver descri
 answer. **Stops** are the ramps a route of that shape would really pay, measured over a copy
 thinned back to `--check-step-deg`, and that is the term `--stop-time-weight` acts in. The
 thinned copy is needed because the point counts routes arrive with say more about the search
-than the route: OMPL returns the handful of nodes its tree stopped at, the Cartesian tree
-returns every station it validated, and charging a ramp at each would rank the two searches
+than the route: a straight move is two points, the Cartesian tree returns every station it
+validated, and charging a ramp at each would rank the two searches
 on how each reports itself.
 
 Thinning is right for counting stops and wrong for pricing moves, which is why it is only
@@ -507,86 +485,6 @@ line has no linear price, so scoring a thinned copy made whole Cartesian routes 
 infinity and drop out of the ranking. Where a move the route really contains still will not
 price, it is charged as a joint move: ranking installs nothing, and an unflyable route is
 supposed to die at verification, after the passes have had their chance at it.
-
-### The resolution the sampling planner checks at
-
-`--segment-length-rad` is OMPL's `longest_valid_segment_length`: one distance in **joint**
-space, so how far it carries the tool depends on which joint moved. At the start pose,
-0.01 rad carries it about 21 mm at the worst joint, which is j3, and 7 to 10 mm at the
-wrist (Path 1's start pose).
-
-It is the one resolution worth coarsening, and the default moved from 0.01 to **0.025** on
-the strength of 80 solves over 10 real transits from Paths 1, 2 and 7 — OMPL alone, no
-anchor pass, no detour, no refinement, endpoints taken from each study's own shipped route:
-
-| step | median solve, paired per transit | route quality | routes refused |
-|---|---|---|---|
-| 0.01 rad | — | 11.0 s of motion | 0 of 20 measured |
-| 0.025 rad | **×0.58** | 11.4 s | 1 of 20 |
-| 0.05 rad | ×0.35 | 14.2 s | 3 of 20 |
-
-0.025 is free: 42% off the solve with route quality unchanged. 0.05 is quicker still but
-hands the refinement passes a route 29% longer, and their budget is fixed, so it is not
-bought back. One transit — `73052-14-R_2t -> via136` — timed out twice at 30 s at 0.01 and
-solved in 3.45 s at 0.025, which matters more than the averages: a transit the sampler
-cannot crack is what sends the planner into the detour.
-
-**What a coarser step costs is routes refused for stepping over something.** OMPL walks a
-joint-space grid; this program then re-checks the route and bisects wherever the tool moves
-more than `--check-step-mm`, so it sees gaps the sampler stepped across and refuses the
-route. Of all 80 solves, **not one** refusal came from a joint-space check — every one came
-from that tool-space bisection. The two measure different quantities, so coarsening
-`--check-step-mm` does not compensate; leave it where it is.
-
-That refusal rate is already non-zero and already varies more by cell than by resolution.
-Counted over nine studies' shipped logs, all at the old 0.01 rad:
-
-| study | refused | sampler runs | rate |
-|---|---|---|---|
-| Good 240R1 Spotweld | 19 | 128 | 14.8% |
-| Path 2 | 14 | 140 | 10.0% |
-| Path 3 | 7 | 100 | 7.0% |
-| Path 4 | 4 | 246 | 1.6% |
-| Path 1 | 2 | 143 | 1.4% |
-| Path 9 | 1 | 208 | 0.5% |
-| Paths 5, 6, 7 | 0 | 52 | 0% |
-| **total** | **47** | **1017** | **4.6%** |
-
-So the 5% measured at 0.025 is not distinguishable from what these cells already do. To
-read it on your own run: `grep -c "not clear under this cell's own check"` on
-`weldpath-log.txt`.
-
-The limit is geometric and no time budget trades against it: a sub-step hides about 21 mm
-of tool travel at 0.01 rad, 52 mm at 0.025 and 104 mm at 0.05, and an obstacle has a fixed
-thickness. The safe step is bounded by the thinnest thing the gun must clear, which is a
-property of the cell. `--ompl-continuous-check` sweeps each sub-step instead of sampling it
-and so has no gap to step over at all; measured, it solved 11 of 20 transits where the
-sampled check solved 20 of 20, so it stays off by default.
-
-That table was measured against resolution alone, and for most of this program's life
-resolution was not what refused these routes. `--scoped-weld-clearance` added a third
-cause that has nothing to do with how finely a move is sampled: the planner was handed the
-weld clearance for the whole transit and could not see the scope that took it back away
-from the welds, so it returned routes that were legal to it and refused here at a *sample*,
-with nothing stepped over. Counted over seven studies run with it on: of 309 routes the
-sampler returned, **161 were refused, every one of them on the first or last move of its
-route** — where a route crosses a weld's radius — and none on a move between. A step-over
-has no reason to prefer the ends.
-
-That scope is gone (see [the clearance a weld pose has earned](#the-clearance-a-weld-pose-has-earned)),
-so only resolution can now separate this check from the planner's own, and the refusal says
-which of the two made it:
-
-```
-... returned a route that is not clear under this cell's own check (move 0 -> 1 of 4
-points is blocked, in contact between two samples of the joint grid, where only the
-tool-space check looks)
-```
-
-or `in contact on the joint grid` for a state the planner should itself have seen, the
-cell's grid being the coarser of the two. The first is what `--segment-length-rad` and
-`--check-step-mm` trade against each other; the second is worth knowing about for its own
-sake.
 
 ### What a second of budget buys
 
@@ -685,10 +583,10 @@ is recorded; solutions the run discarded leave nothing behind.
 The two files line up waypoint-for-waypoint at their ends, so a segment can be replayed
 either way and compared. On a two-segment sample the point counts came out the same either
 way — 4 and 3 — while the emitted schedule fell from 3.65 s to 3.30 s and from 2.99 s to
-2.50 s. Refinement is not mainly a waypoint-count story: the sampling planner returns few
-points to begin with, and what the passes buy is a better route between them.
+2.50 s. Refinement is not mainly a waypoint-count story: a route comes down to few
+points, and what the passes buy is a better route between them.
 
-Picking good endpoints is not enough. RRTConnect returns the *first* path it finds, and
+Picking good endpoints is not enough. The joint tree returns the *first* path it finds, and
 reducing waypoints cannot change a route — deleting a point that a straight move already
 bypasses leaves a wide arc exactly as wide. So a shortcutting pass runs before the
 reduction: it densifies the planner's path, then repeatedly picks two states on it and
@@ -839,7 +737,7 @@ and easier to plan.
 Nothing is *planned* as linear motion. Every solver hands back joint states, and the profile
 each move is flown under is read off the route afterwards: a move is `LIN` when either of
 its two ends is within `--near-panel-mm` of a panel or tooling, and `PTP` otherwise. Where a
-stretch came from plays no part. An OMPL edge with both ends in the band ships linear, and
+stretch came from plays no part. A joint-tree edge with both ends in the band ships linear, and
 an edge of the Cartesian tree with both ends outside it ships as a joint move. Deciding by
 measurement is the point: where a near-panel stretch begins and ends is itself an output of
 pathfinding, so it cannot be picked in advance.
@@ -918,8 +816,7 @@ records the gun opening it ran at: the panel names it, and that search's poses a
 are read with the gun there. The straight chord is drawn at the segment's arrival opening.
 
 **Both searches are shown, and the viewer says which is which.** A segment can run the
-Cartesian tree on the direct transit and the joint tree (`--joint-tree`) in the sampling
-planner's slot, and the two are worth reading side by side: the same endpoints, the same
+Cartesian tree on the direct transit and the joint tree, and the two are worth reading side by side: the same endpoints, the same
 cell, failing in different places. The kind is named against every search in the panel,
 because the same drawn edge means different things — a Cartesian edge is a straight tool
 move, checked pose by pose, while a joint edge is a chord in joint space, which bows
@@ -954,8 +851,8 @@ the source meshes, because those differ — a viewer showing the pretty meshes w
 gun comfortably clear of something the planner was certain it had hit.
 
 It is written whatever the segment failed on. Where no tree was built — the segment failed
-at a locator and never attempted a transit, the clock ran out before a search began, or OMPL
-held the sampling slot with no band in force — what lands there is the cell,
+at a locator and never attempted a transit, or the clock ran out before a search began —
+what lands there is the cell,
 the straight chord between the two endpoints with its clearance along it, and the reason.
 
 **One segment's search is bounded by the clock as well as by its budgets.** Every other
@@ -1013,7 +910,7 @@ rather than overruling them after the fact.
 whether or not phase one found anything, and its route is ranked against phase
 one's -- the cheaper of the two ships, and the log names which search it came from. It is
 not a fallback: the two searches differ less in whether they succeed than in what they come
-back with. OMPL samples joint space uniformly and returns the first route its seed leads it
+back with. The joint tree samples joint space and returns the first route its seed leads it
 to, so beside a panel that is usually the one standing well off it, there being nothing to
 draw the search into the gap; the tree steers along the tool's own line and stays in exactly
 that corridor. A phase one that solved is therefore no evidence that the tree had nothing
@@ -1051,7 +948,7 @@ with nothing between its cuts, and a route with no state in the band at all, sin
 replanning that would repeat the search phase one has just failed. Each gap that needs a
 search can cost up to the full phase-one and phase-two budget.
 
-The route then goes through exactly the same labelling as an OMPL route. With
+The route then goes through exactly the same labelling as a joint-tree route. With
 `--cartesian-recut false`, nothing turns the out-of-band stretches into joint motion
 beforehand: those moves label `PTP` by the endpoint rule, and refinement turns them into
 long joint moves by cutting across them once both ends of a cut lie outside the band.
@@ -1346,7 +1243,7 @@ partway through a move.
 **A transit with no direct route is retried as `w1 -> f1 -> f2 -> w2`.** `f1` is the start
 locator's own fallback pose and `f2` the end locator's, each a place to stand just clear of
 the pocket that end sits in — so the route is two extractions with a traverse between them,
-and it is what runs where a second, longer OMPL phase used to. That phase asked the same
+and it is what runs where a second, longer sampling phase used to. That phase asked the same
 planner the same question again, from a new seed at a gun opening it had not reached; but a
 transit that has beaten the straight move, every phase-one run and the Cartesian tree is not
 one waiting for a longer look at the same space. It is one whose two ends cannot see each
@@ -1355,7 +1252,7 @@ swap: the openings that phase would have walked are walked here per leg.
 
 **Each leg gets the solver that suits it.** The leg between a locator and that locator's own
 fallback goes to the Cartesian tree alone. The tree steers along the tool's own straight
-line, which is the shape a pull-back out of a pocket has; OMPL samples joint space uniformly
+line, which is the shape a pull-back out of a pocket has; the joint tree samples joint space
 with nothing drawing it into the gap beside the fixture, so there it is both the slower
 solver and the one likelier to come back swinging the gun across the panel. The leg between
 the two poses runs through open air and gets the straight chord and then the joint solver,
@@ -1471,10 +1368,9 @@ its end, and the same argument applies there.
 
 **Every pose the leg is pinned to is screened as the list is built**, for the same
 reason: both endpoints, and the fallback pose where the route goes through one. Validity at
-a given opening is a contact query apiece; letting OMPL find out costs a whole solve, and
-every further run at that opening rediscovers it just as slowly. A rejected opening is
-logged with its reason — a microsecond screen would otherwise pass in silence where a
-failed OMPL run announces itself at length — and the list is filled from further down the
+a given opening is a contact query apiece; letting the searches find out costs every run
+at that opening, each rediscovering it. A rejected opening is logged with its reason — a
+microsecond screen would otherwise pass in silence — and the list is filled from further down the
 order in its place.
 
 A weld's openings are process data and are never overridden — if the robot cannot reach the
@@ -1713,7 +1609,7 @@ in one cell and that cell's hull contains it, so no padding is needed to avoid a
 **It does not fix this cell, and the cost is severe.** The void being bridged is about
 8 mm across, so resolving it needs cells of that order — which would mean hundreds of
 thousands of hulls. At 300 mm the weld study already fails to plan at all, because the
-slower checks starve the sampling planner of its time budget. Leave it off unless a
+slower checks starve the searches of their time budget. Leave it off unless a
 particular cell has a large open feature (a gun throat, a deep fixture pocket) that a
 single hull is closing off, which is the case it was built for.
 
@@ -1956,9 +1852,8 @@ A selection; `python main.py --help` lists every flag with its current default.
 | --- | --- | --- |
 | `--check-step-deg` | 3 | collision checking resolution along a move, in joint space |
 | `--check-step-mm` | 7 | tool-space companion to it; also the station spacing along a linear move |
-| `--segment-length-rad` | 0.025 | collision resolution inside the sampling planner, as OMPL's `longest_valid_segment_length`; coarser is quicker and refuses more routes for stepping over something |
 | `--phase-one-runs` | 20 | sampling-planner runs per transit (the joint tree by default), keeping the cheapest that solves |
-| `--phase-one-solve-seconds` | 30 | how long one of those runs may search. Bounds OMPL, and the joint tree only under `--phase-one-samples 0` |
+| `--phase-one-solve-seconds` | 30 | how long one of those runs may search, only under `--phase-one-samples 0` |
 | `--phase-one-samples` | 180 | how many samples one joint-tree run draws before giving up, so it makes the same attempt on any machine; only `--segment-minutes` bounds its time. About 30 s at the median rate measured on 2026-11-30. 0 uses the seconds |
 | `--finish-attempts` | 4 | candidate routes a transit may offer to the finishing passes before it is given up on, cheapest first. A route refused by the stop-band clearing or the final verification is refused for its own shape, so the next one is worth trying; 1 is the old behaviour |
 | `--cartesian-solve-seconds` | 120 | time at one gun opening before the tree gives that opening up as having no route, spent on every transit the band is on for; 0 disables the tree. `--cartesian-seconds` still works. Abandons an opening only under `--cartesian-solve-samples 0` |
@@ -1969,10 +1864,10 @@ A selection; `python main.py --help` lists every flag with its current default.
 | `--cartesian-wide-box-mm` | 300 | how far clear of the panels and tooling a second, wider box stands, offered to a detour's extraction legs after a seed has failed; the box sampled then encloses both. 0 leaves it out |
 | `--cartesian-recut` | true | cut a Cartesian-tree route where it leaves the band and replan the parts outside it with phases one and two |
 | `--phase-two-max-runs` | 10 | sampling-planner runs for a gap the recut has to join, and for a detour's traverse, stopping at the first solution. No longer a stage of a transit |
-| `--phase-two-solve-seconds` | 240 | how long one of those runs may search. Bounds OMPL, and the joint tree only under `--phase-two-samples 0` |
+| `--phase-two-solve-seconds` | 240 | how long one of those runs may search, only under `--phase-two-samples 0` |
 | `--phase-two-samples` | 1400 | how many samples one of those joint-tree runs draws before giving up, in place of the seconds; about 240 s at the same median rate. 0 uses the seconds |
 | `--segment-minutes` | 60 | wall clock for one segment's search; past it the segment is reported as failed and the run moves on. 0 removes the limit |
-| `--workers` | 0 | how many attempts run at once, on threads. 0 is one per core bar one, capped at 8. Reaches the Cartesian tree (one thread per gun opening), the joint tree's phase one (one per run) and the refinement, which is deferred until every segment has been searched and then run a segment per thread; OMPL stays sequential. 1 runs everything inline |
+| `--workers` | 0 | how many attempts run at once, on threads. 0 is one per core bar one, capped at 8. Reaches the Cartesian tree (one thread per gun opening), the joint tree's phase one (one per run) and the refinement, which is deferred until every segment has been searched and then run a segment per thread. 1 runs everything inline |
 | `--refine-attempts` | 1 | how many times each segment's shortcut and polish are run, the quickest kept. Every attempt is a job in the one deferred queue, so attempts fill the threads alongside other segments rather than waiting their turn |
 | `--direct-clearance-mm` | 4 | room the straight joint move has to keep to be taken without searching; under it the next gun opening is tried and then the searches. 0 asks nothing beyond the collision check |
 | `--min-gun-openings` | 5 | gun openings phase one deals its runs round, the cheapest solution of the set shipping |
@@ -2051,10 +1946,6 @@ Exit code is 0 when every segment planned, 1 otherwise.
   attempts between runs. A fallback pose per end, searched per transit, makes this much
   less likely; a cell with tighter clearances may need `--phase-one-runs` or
   `--cartesian-solve-seconds` raised, and `--segment-minutes` with them.
-* The Python OMPL bindings do not expose the planner's time budget; it is written into
-  the C++ struct directly (see [How long each run may
-  search](#how-long-each-run-may-search)),
-  and the joint tree, the default planner, keeps its own clock.
 * Convex decomposition overstates penetration where a hull is a poor fit — on the sample
   cell the gun/base pair reads 62.6 mm against 7.1 mm on the exact meshes. Such pairs get
   a corrected pair margin rather than being disabled, so they are still checked. The
@@ -2071,8 +1962,8 @@ Exit code is 0 when every segment planned, 1 otherwise.
   sample study passed validation while reaching 7.6 mm *inside* a panel. A
   positive `--obstacle-clearance-mm` or the clearance penalty both hide this by keeping the
   route away from surfaces, but neither fixes it. The real fix is a swept check — the scene
-  already configures `BulletCastBVHManager` as its continuous plugin, and only OMPL under
-  `--ompl-continuous-check` uses it.
+  already configures `BulletCastBVHManager` as its continuous plugin, though nothing here
+  uses it.
 * The gun opening search covers `--min-gun-openings` plus `--extra-gun-openings`
   candidates, and the retune `--retune-gun-openings` more, rather than treating the
   opening as a continuous dimension — so a transit that needs some other specific

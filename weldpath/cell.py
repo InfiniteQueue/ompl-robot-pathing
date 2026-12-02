@@ -705,8 +705,8 @@ class Cell:
 
         **What a worker must never do is touch the environment.**  ``sync_env`` and
         ``_set_obstacle_clearance`` write to it, and both are called from the segment
-        level -- ``ToolpathPlanner._clearance_for`` wraps the whole segment and the OMPL
-        path syncs before it plans -- which is outside any parallel phase.  Nothing in
+        level -- ``ToolpathPlanner._clearance_for`` wraps the whole segment -- which is
+        outside any parallel phase.  Nothing in
         this file enforces that; it is a property of where the pool is used.
 
         Built on the calling thread before any worker starts, so the clones themselves are
@@ -764,10 +764,9 @@ class Cell:
 
         The hot path leaves the environment where it stands -- see ``_solver`` -- so a
         caller that reads ``self.env`` rather than this cell has to say so.  There are
-        three kinds and they are all outside the search: the sampling planner, which is
-        handed ``self.env`` and reads the gun opening off its current state; the hull
-        exporters, which write geometry at whatever pose the environment is holding; and
-        ``--probe-point``, which asks what the links contain at a pose.
+        two kinds and they are both outside the search: the hull exporters, which write
+        geometry at whatever pose the environment is holding, and ``--probe-point``, which
+        asks what the links contain at a pose.
 
         It costs what a state load used to cost, which is the whole reason it is asked
         for by name instead of being what every collision check pays.
@@ -788,13 +787,11 @@ class Cell:
     def in_collision(self, q: np.ndarray) -> bool:
         """Whether ``q`` is in contact at the margins in force.
 
-        **This is the whole of the collision question, and that is deliberate.**  The
-        margins the environment holds are what the sampling planner is handed and what it
-        validates its own route against, so a verdict reached here and a verdict reached
-        inside the planner differ only in how finely the move between two states is
-        sampled -- never in what counts as clear.  There used to be a second rule on top,
-        the scoped weld relaxation, which refused a state the margins allowed; it lived
-        here, in Python, where the planner could not see it, and it is gone.  See
+        **This is the whole of the collision question, and that is deliberate.**  Every
+        search asks it, so they all agree on what counts as clear and can differ only in
+        how finely the move between two states is sampled.  There used to be a second rule
+        on top, the scoped weld relaxation, which refused a state the margins allowed; it
+        is gone.  See
         ``ToolpathPlanner._earned_weld_clearance`` for what replaced it.
 
         **The contact test is remembered per state**, the callers asking it of the same

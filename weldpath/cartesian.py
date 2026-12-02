@@ -1,16 +1,15 @@
 """Cartesian-space tree search: a route whose every edge is a straight tool move.
 
-OMPL cannot do this.  Its only move profile is ``OMPLRealVectorMoveProfile``, whose state
-space is the joint vector, so every edge it produces is a joint-space straight line and no
-setting changes that.  The bindings expose no hook for a custom motion validator either,
-so a linear-profile tree has to be its own planner rather than a configuration of theirs.
+The joint tree cannot do this: its edges are joint-space straight lines, which is what
+lets it turn a wrist and what keeps it from following the tool's line.  A linear-profile
+tree has to be a search of its own.
 
 What is *not* different is the state space.  A tool pose does not determine an arm
 configuration -- one pose has several inverse kinematics branches, and an edge that is
 clear on one is blocked on another.  A tree whose nodes were poses would therefore keep
 finding routes that no single configuration can execute, and joining two of its edges
 could demand a wrist flip in the middle of a move the controller drives as a straight
-line.  So the nodes here are joint states, exactly as OMPL's are.  Only the **edge**
+line.  So the nodes here are joint states, exactly as the joint tree's are.  Only the **edge**
 changes: the joint chord becomes the Cartesian line, checked along the curve the tool
 actually follows.
 
@@ -86,7 +85,7 @@ class CartesianBudget:
     the far endpoint, so it returns straight tool moves over the whole transit including
     the part of it that runs nowhere near a panel, where a straight-line route was never
     what anyone wanted.  With this on, ``planning._recut_outside_band`` cuts the route
-    where it leaves the band and gives what is outside back to the sampling planner.
+    where it leaves the band and gives what is outside to the joint tree.
 
     ``min_step_mm`` is the counterpart of ``jointtree.JointBudget.min_step_rad``.  An
     extend keeps the stations that cleared, but when the very first one fails -- no
@@ -136,7 +135,7 @@ class CartesianBudget:
     orient_weight_mm_per_rad: float = 200.0     # a radian of turn as this much tool travel
     branch_seeds: int = 8           # scattered seeds tried when the continuing one fails
     branch_refusals: int = 16       # coincident meetings refused before the case is given up
-    recut: bool = True              # re-plan the stretches outside the band with OMPL
+    recut: bool = True              # re-plan the stretches outside the band, joint tree
     seed: int = 0
     box: tuple | None = None        # a wider box to sample in as well; see ``_sample``
     wide_box_mm: float = 300.0      # how far clear of the fixture that wider box stands

@@ -1,15 +1,16 @@
 """Joint-space tree search: the Cartesian tree's framework with the joint chord as its edge.
 
-:mod:`weldpath.cartesian` exists because OMPL cannot plan linear motion.  This module
-exists for the opposite reason: OMPL *can* plan joint motion, and does, and we cannot see
-inside it.  What the profiling found is that a sampling run's time is not going where the
-obvious story says it is -- ``contactTest`` is **0.013 ms** with the robot 150 mm clear
-against **4.7 ms** 5 mm off a panel, so collision checking in open air is nearly free, and
-yet an OMPL run in open air is not.  The cost is inside the planner, it is not the
-geometry, and no flag reaches it.  Putting the same state space and the same edge in a
-loop of our own makes that cost attributable and the sampling ours to change.
+:mod:`weldpath.cartesian` exists because a joint-space planner cannot plan linear motion.
+This module is the joint-space planner, and it replaced the one this program used to call
+-- OMPL, through Tesseract -- because nothing inside that could be seen.  What the
+profiling found was that a sampling run's time was not going where the obvious story said
+-- ``contactTest`` is **0.013 ms** with the robot 150 mm clear against **4.7 ms** 5 mm off
+a panel, so collision checking in open air is nearly free, and yet an OMPL run in open air
+was not.  The cost was inside the planner, not the geometry, and no flag reached it.
+Putting the same state space and the same edge in a loop of our own made that cost
+attributable and the sampling ours to change.
 
-**The same state space, deliberately.**  Nodes are joint vectors, as OMPL's are and as the
+**The same state space, deliberately.**  Nodes are joint vectors, as OMPL's were and as the
 Cartesian tree's are.  Nothing here is a different problem; it is the same problem solved
 where we can read the clock.
 
@@ -18,11 +19,11 @@ where we can read the clock.
 * **The edge is checked by the cell, not by the planner.**  Every extend is
   :meth:`Cell.segment_collides` at ``--check-step-deg`` with the tool-space bisection
   under it -- the *same* test ``planning._route_fault`` applies to a finished route.  So a
-  route from here cannot be refused by it.  OMPL's can and is: it bounds
+  route from here cannot be refused by it.  OMPL's could be, and were: it bounded
   ``longest_valid_segment_length``, one distance over the whole joint vector in its own
   metric, which is not commensurable with the largest-single-joint rule the cell uses, and
   counted over the shipped logs of nine studies **47 of 1017 sampler runs came back with a
-  route this cell then refused**.  Those are whole searches thrown away.
+  route this cell then refused**.  Those were whole searches thrown away.
 * **A blocked extend keeps its clear prefix.**  The extend is that same
   ``segment_collides`` cut into ``--check-step-deg`` pieces so that the part which cleared
   is still a place for the tree to stand.  This is the one thing a single-shot check
@@ -69,7 +70,7 @@ a near-panel move linear, and a linear move is flown along the tool's straight l
 than along the joint chord this validated.  At one check step apart the two curves
 coincide, so handing back the stations is what makes the route clear under the cell's own
 check *as shipped* rather than only as planned.  Returning the waypoints would also have
-been sound -- it is exactly the footing OMPL's four-point routes are already on, and
+been sound -- it was the footing OMPL's four-point routes were on, and
 ``_verify_runs`` is what catches a run that will not fly -- but it would be sound by the
 grace of a downstream pass rather than by construction.
 
@@ -434,8 +435,8 @@ def _sample(rng: np.random.Generator, cell: Cell, qa: np.ndarray, qb: np.ndarray
             budget: JointBudget) -> np.ndarray:
     """A configuration to grow towards: uniform over the limits, or over a box in them.
 
-    Uniform over the limits is what OMPL's ``RealVectorStateSpace`` does, and it is the
-    default here so that the comparison is of the search and not of the prior put on it.
+    Uniform over the limits is the default, as it was in the OMPL planner this replaced,
+    so that the comparison between the two was of the search and not of the prior.
     ``margin_rad`` is the other option and it is the Cartesian tree's: the arm is expected
     somewhere between its two endpoints, and a detour that leaves that region by more than
     this is not a detour.

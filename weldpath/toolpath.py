@@ -32,7 +32,7 @@ from .fallback import FallbackFinder
 from .penalty import GunPreference
 from . import parallel
 from .planning import (DEFAULT_FINISH_ATTEMPTS, LIN, PTP, Deadline, LinearZone,
-                       MotionModel, OmplBudget, PlanningError,
+                       MotionModel, PlanningError, SamplerBudget,
                        Relocation, StandOff, opening_cap, snap_opening, unique_openings,
                        plan_freespace, _flatten, _refine_chain, _same_opening,
                        _split_runs, _stop_cost, _verify_runs, rotation_angle, validate)
@@ -237,7 +237,7 @@ class Segment:
     target: str
     phases: list[Phase] = field(default_factory=list)
     error: str | None = None
-    # The same motion with each freespace transit as the sampling planner returned it,
+    # The same motion with each freespace transit as its search returned it,
     # before shortcutting and reduction. The linear phases are shared with ``phases``,
     # since nothing optimises those. Only populated when it is asked for.
     raw_phases: list[Phase] = field(default_factory=list)
@@ -294,7 +294,7 @@ NEAR_PANEL_HEADROOM_MM = PROBE_EPSILON_MM
 
 class ToolpathPlanner:
     def __init__(self, cell: Cell, man: Manifest, *,
-                 ompl: OmplBudget | None = None,
+                 sampling: SamplerBudget | None = None,
                  cartesian: CartesianBudget | None = None,
                  joint: JointBudget | None = None,
                  fallback_runs: int = 0, relocate: Relocation | None = None,
@@ -304,8 +304,7 @@ class ToolpathPlanner:
                  gun: GunPreference | None = None, retune_openings: int = 0,
                  fallback_mm: float = 100.0, fallback_step_mm: float = 40.0,
                  fallback_poses: int = 2,
-                 segment_length: float = 0.02, check_step_deg: float = 3.0,
-                 continuous_check: bool = False,
+                 check_step_deg: float = 3.0,
                  shortcut_seconds: float = 2.0, polish_seconds: float = 5.0,
                  near_panel_mm: float = 0.0, linear_speed_mm_s: float = 0.0,
                  linear_crossing_penalty_s: float = 0.0,
@@ -330,17 +329,13 @@ class ToolpathPlanner:
         self.cell = cell
         self.man = man
         self.log = log
-        self.ompl = ompl or OmplBudget()
-        # Only ever reached when the sampling planner's first phase came back empty, and
-        # only where the near-panel band is in force.  A cell whose transits solve never
-        # pays for it.
+        # How many joint-tree runs a transit gets, and how long each may search.
+        self.sampling = sampling or SamplerBudget()
+        # Only where the near-panel band is in force; ranked against the joint tree's
+        # routes.
         self.cartesian = cartesian
-        # Set, the sampling planner's slot is run by ``weldpath.jointtree`` instead of
-        # OMPL -- ``--joint-tree``.  It replaces that planner rather than joining the
-        # candidate set: the two answer the same question over the same state space, so
-        # running both would spend one budget twice.  The Cartesian tree is untouched and
-        # still ranked against whatever this returns.
-        self.joint = joint
+        # How the joint tree searches: ``weldpath.jointtree``.  ``None`` is its defaults.
+        self.joint = joint or JointBudget()
         self.fallback_runs = fallback_runs
         # Wall clock for one segment's search.  Every budget below it bounds a part of the
         # search and they multiply, so this is what bounds a segment that has no route at
@@ -367,8 +362,6 @@ class ToolpathPlanner:
         # How far the shortcut and polish passes displace a waypoint when they try
         # relocating one, and how the distance is drawn between those bounds.
         self.relocate = relocate or Relocation()
-        self.segment_length = segment_length
-        self.continuous_check = bool(continuous_check)
         self.check_step = np.deg2rad(check_step_deg)
         self.shortcut_seconds = shortcut_seconds
         self.polish_seconds = polish_seconds
@@ -1806,9 +1799,7 @@ class ToolpathPlanner:
         raw_legs: list | None = [] if self.keep_unrefined else None
         legs = plan_freespace(
             self.cell, transit_start, transit_end,
-            ompl=self.ompl, cartesian=self.cartesian, joint=self.joint,
-            segment_length=self.segment_length,
-            continuous_check=self.continuous_check,
+            sampling=self.sampling, cartesian=self.cartesian, joint=self.joint,
             check_step=self.check_step,
             fallback_find=self._fallback_for(a, b, transit_start, transit_end),
             fallback_runs=self.fallback_runs, relocate=self.relocate,

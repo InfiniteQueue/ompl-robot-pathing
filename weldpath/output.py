@@ -131,8 +131,7 @@ def build_document(cell: Cell, man: Manifest, segments: list[Segment],
                    timing: Timing, unrefined: bool = False) -> dict:
     """Serialise the planned motion.
 
-    ``unrefined`` writes each segment's raw phases instead -- the sampling planner's own
-    output, before shortcutting and waypoint reduction -- in the same schema, so the two
+    ``unrefined`` writes each segment's raw phases instead -- the searches' own output, before shortcutting and waypoint reduction -- in the same schema, so the two
     files can be diffed or replayed against each other.
     """
     out_segments = []
