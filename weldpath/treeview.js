@@ -1,7 +1,7 @@
-/* weldpath failure viewer.
+/* weldpath search viewer.
  *
- * Reads window.WELDPATH_TREE, written beside it by weldpath.treeview, and draws the
- * searches that failed: the cell as the planner collided against it, the two trees of each
+ * Reads window.WELDPATH_TREE, written beside it by weldpath.treeview, and draws one
+ * segment's searches, whether it failed or (under --treeview-all) planned: the cell as the planner collided against it, the two trees of each
  * pair that grew towards each other, and the gun and arm wherever a node is clicked.
  *
  * A search is a cartesian tree or a joint tree -- solves[].kind, absent in files written
@@ -84,9 +84,10 @@ canvas.dragging { cursor: grabbing; }
 #panel h1 { font-size: 14px; margin: 0 0 2px; letter-spacing: .01em; }
 #panel h2 { font-size: 11px; text-transform: uppercase; letter-spacing: .08em;
   color: #8b929b; margin: 16px 0 6px; font-weight: 600; }
-.fail { color: #ffb4a8; background: #2e1d1b; border: 1px solid #5d2f29;
+.fail, .planned { color: #ffb4a8; background: #2e1d1b; border: 1px solid #5d2f29;
   border-radius: 5px; padding: 7px 9px; margin: 8px 0 0; font-size: 12px;
   white-space: pre-wrap; word-break: break-word; }
+.planned { color: #b5e3b0; background: #1a271b; border-color: #2f5231; }
 label.row { display: flex; align-items: center; gap: 7px; padding: 2px 0;
   cursor: pointer; user-select: none; }
 label.row input { accent-color: #6aa9ff; margin: 0; }
@@ -136,7 +137,7 @@ function el(tag, attrs, kids) {
 function fail(message) {
   document.head.appendChild(el('style', { text: STYLE }));
   document.body.appendChild(el('div', { id: 'panel' }, [
-    el('h1', { text: 'weldpath failure viewer' }),
+    el('h1', { text: 'weldpath search viewer' }),
     el('p', { class: 'fail', text: message }),
   ]));
 }
@@ -346,11 +347,23 @@ const KIND = { cartesian: 'cartesian tree', joint: 'joint tree' };
 const kindOf = info => (info && info.kind) ? (KIND[info.kind] || info.kind) : '';
 /* The seed, where the file carries one -- older files do not, so this reads as blank
  * rather than as "seed undefined".  Worth showing beside every search because each
- * one is deterministic in its seed: two searches reading the same number drew the
- * same configurations in the same order, whatever their labels say, and the only
- * thing that can differ between them is where the geometry stopped an extend. */
+ * one is deterministic in its seed: two joint searches reading the same number drew
+ * the same configurations in the same order, whatever their labels say, and differ only
+ * in where the geometry stopped an extend.  Two cartesian searches agree only until an
+ * extend first needs scattered IK seeds, which are drawn from the same stream. */
 const seedOf = info => (info && info.seed !== undefined && info.seed !== null)
   ? `seed ${info.seed}` : '';
+/* The gun opening a search ran at, which its poses and clearances are drawn at.  Blank in
+ * older files, which recorded none and drew everything at one opening. */
+const hasOpening = info => !!info && info.gun_opening_mm !== undefined &&
+  info.gun_opening_mm !== null;
+const openingOf = info => hasOpening(info)
+  ? `gun ${info.gun_opening_mm} ${DATA.units}` : '';
+/* Whether a label already names that opening -- most of the planner's do. */
+const namesOpening = (label, info) => {
+  const m = /gun at ([0-9.]+)/.exec(label || '');
+  return !!m && Math.abs(parseFloat(m[1]) - info.gun_opening_mm) < 0.01;
+};
 /* The biggest search is the one shown first.  Every search is in the file and one click
  * away, but a dozen overlapping trees on opening is a picture of nothing. */
 let biggest = 0;
@@ -374,7 +387,8 @@ if (DATA.chord) {
   for (let i = 1; i < n; i++)
     edges.push({ a: i - 1, b: i, path: [DATA.chord.tcp[i - 1], DATA.chord.tcp[i]] });
   sets.push({
-    name: 'the straight chord', key: 'chord', solve: -1, colour: C.chord, count: n,
+    name: ['the straight chord', openingOf(DATA.chord)].filter(Boolean).join(', '),
+    opening: DATA.chord.gun_opening_mm, key: 'chord', solve: -1, colour: C.chord, count: n,
     tcp: DATA.chord.tcp, clearance: DATA.chord.clearance, pose: DATA.chord.pose,
     q: DATA.chord.q, parent: null, edges: edges, on: sets.length === 0,
   });
@@ -527,7 +541,12 @@ function showMeasure() {
 function buildPanel() {
   panel.innerHTML = '';
   panel.appendChild(el('h1', { text: DATA.segment }));
-  panel.appendChild(el('div', { class: 'fail', text: DATA.failure || 'no reason recorded' }));
+  /* Worded for what is known when the file is written: the refinement runs afterwards,
+   * so this cannot say how the segment ended up. */
+  panel.appendChild(DATA.planned
+    ? el('div', { class: 'planned', text:
+        'The search found a route. Written before the shortcut and polish ran.' })
+    : el('div', { class: 'fail', text: DATA.failure || 'no reason recorded' }));
 
   panel.appendChild(el('h2', { text: 'show' }));
   panel.appendChild(checkbox('cell geometry', 'statics', C.statik));
@@ -581,8 +600,9 @@ function buildPanel() {
      * seed 4 · seed 4" reads as a fault in the viewer rather than as emphasis. */
     const tag = seedOf(info);
     const twice = tag && note && note.indexOf(tag) >= 0;
-    if (note || tag) group.appendChild(el('div', { class: 'lbl',
-      text: [note, twice ? '' : tag].filter(Boolean).join(' · ') }));
+    const gun = hasOpening(info) && !namesOpening(note, info) ? openingOf(info) : '';
+    if (note || tag || gun) group.appendChild(el('div', { class: 'lbl',
+      text: [note, twice ? '' : tag, gun].filter(Boolean).join(' · ') }));
     for (const s of mine) {
       const input = el('input', { type: 'checkbox' });
       input.checked = s.on;
@@ -607,9 +627,12 @@ function buildPanel() {
   }
   if (!sets.some(s => s.key !== 'chord'))
     panel.appendChild(el('p', { class: 'none', text:
-      'No search tree was built for this segment — the band was off, the segment ' +
-      'failed before a tree had a turn, or it failed at a locator rather than a ' +
-      'transit. The straight chord is shown instead.' }));
+      (DATA.planned
+        ? 'No search tree was built for this segment — a straight move was taken, ' +
+          'or the route came from a search that keeps no tree (OMPL).'
+        : 'No search tree was built for this segment — the band was off, the segment ' +
+          'failed before a tree had a turn, or it failed at a locator rather than a ' +
+          'transit.') + ' The straight chord is shown instead.' }));
   /* Said once here rather than per search: the two kinds draw the same way and mean
    * different things, and a reader comparing a bowed tree against a straight one needs to
    * know that is the edge and not the search doing better. */
@@ -647,7 +670,7 @@ function buildPanel() {
   panel.appendChild(el('h2', { text: 'segment' }));
   const info = [['units', DATA.units]];
   if (DATA.gun_opening_mm !== null && DATA.gun_opening_mm !== undefined)
-    info.push(['gun opening', `${DATA.gun_opening_mm} ${DATA.units}`]);
+    info.push(['arrival opening', `${DATA.gun_opening_mm} ${DATA.units}`]);
   if (DATA.searches)
     info.push(['tree searches', DATA.dropped
       ? `${SOLVES.length} kept of ${DATA.searches}` : `${DATA.searches}`]);
@@ -685,6 +708,9 @@ function showPicked() {
   }
   if (mine && mine.seed !== undefined && mine.seed !== null)
     pairs.push(['seed', `${mine.seed}`]);
+  const gun = mine ? mine.gun_opening_mm : set.opening;
+  if (gun !== undefined && gun !== null)
+    pairs.push(['gun opening', `${gun} ${DATA.units}`]);
   if (set.parent) pairs.push(['parent', set.parent[index] < 0 ? 'root' : set.parent[index]]);
   const p = set.tcp[index];
   pairs.push(['tool', `${p[0]}, ${p[1]}, ${p[2]}`]);

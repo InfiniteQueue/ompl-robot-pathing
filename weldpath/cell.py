@@ -1,6 +1,7 @@
 """Tesseract environment construction, collision configuration and kinematics helpers.
 
-Two things here are load-bearing and were established by measurement rather than taste:
+Three things here are load-bearing, the first two established by measurement rather
+than taste:
 
 * **The collision margin must be negative.**  ``planning.contact_ok_distance_mm`` in the
   manifest is a tolerance for contact, not a safety buffer.  The gun genuinely rests
@@ -177,7 +178,7 @@ class Cell:
         # And for the contact test itself, which is the one question every search and
         # every pass arrives at and which nothing remembered.  A verdict belongs to the
         # margins it was reached under as well as to the state, so this is emptied where
-        # they change -- ``_set_obstacle_clearance`` -- rather than keyed on them.  The
+        # they change -- ``_set_obstacle_clearance`` -- rather than keyed on them.
         self._collision_cache: dict[tuple[float, bytes], bool] = {}
         self.counters = dict.fromkeys(COUNTER_NAMES, 0)
         self._state = None                      # keeps the SWIG state object alive
@@ -359,11 +360,21 @@ class Cell:
         self.gun_value = self.man.gun_joint_value(opening_mm)
         self._state = None
 
+    def opening_mm(self) -> float | None:
+        """The opening the gun is held at, in manifest units; ``None`` with no gun joint.
+
+        Read back off the joint value, so it says what is being collided against whoever
+        set it, including a caller that entered no :meth:`gun_opening` block.
+        """
+        if not self.gun_joint_name:
+            return None
+        return float(self.man.gun_opening(self.gun_value))
+
     @contextlib.contextmanager
     def gun_opening(self, opening_mm: float | None):
         """Plan a stretch of motion with the gun held at a given opening.
 
-        The tip is 145k triangles of geometry swinging through 200 mm, so where it sits
+        The tip is 145k triangles of geometry swinging through some 170 mm, so where it sits
         decides what the robot can fit through -- a transit that is blocked with the gun
         closed can be clear with it open, and the reverse.  ``None`` leaves it alone.
         """
@@ -414,7 +425,7 @@ class Cell:
 
         Widening no longer drags the penalty's own reads out with it.  Those go through
         the narrow manager :meth:`_build_penalty_probe` keeps, so a caller that needs to
-        see 145 mm because of ``--linear-introduce-mm`` no longer makes every per-station
+        see 120 mm because of ``--linear-introduce-mm`` no longer makes every per-station
         factor read pay for the distance it asked for.
         """
         self._extra_probe_mm = max(self._extra_probe_mm, float(probe_mm))
@@ -431,7 +442,7 @@ class Cell:
         The default margin is driven hugely negative so self-collision pairs stay silent
         and the query cost is confined to the pairs a clearance question is about.
 
-        Cloning is free: measured on Path 4's cell, 11688 shells, the build took 0.00 s at
+        Cloning is free: measured on Path 4's cell, 11020 shells, the build took 0.00 s at
         every width from 10 mm to 145.  What a manager costs is its broadphase's memory
         and the width it is asked to sweep, not its construction -- which is why a probe
         per threshold is affordable at all.
@@ -474,9 +485,10 @@ class Cell:
         What changes is the price.  The wide manager exists because ``_reads_near`` is
         asked whether a state is within ``--near-panel-mm`` or ``--linear-introduce-mm``
         and has to be able to tell a measurement from the query running out of range, so
-        it is sized past the wider of those -- 145 mm at the defaults.  That inflates every
-        shell's bounds by 145 mm before the broadphase runs.  Measured on Path 4's cell,
-        11688 convex shells: 252 ms a query at 145 mm against 73 ms at 25 mm, 3.46x, and
+        it is sized past the wider of those -- 120.001 mm at the defaults, 145 when this was
+        measured.  That width inflates every shell's bounds before the broadphase runs.
+        Measured on Path 4's cell, 11020 convex shells, at the old width: 252 ms a query at
+        145 mm against 73 ms at 25 mm, 3.46x, and
         the penalty is the *frequent* caller -- 1.19 reads per station of a linear check,
         against a handful of band reads per polish attempt, which the model caches per
         state anyway.
@@ -553,7 +565,7 @@ class Cell:
         That matters because these are the frequent readers and they all used to read the
         widest probe anything in the program asked for -- 145 mm at the defaults, since
         ``--linear-introduce-mm`` is 120 and the reading had to be distinguishable from
-        the query running out of range.  Measured on Path 4's cell, 11688 shells, each
+        the query running out of range.  Measured on Path 4's cell, 11020 shells, each
         width averaged over the 45 states of one route: 180 ms a query at 145 mm, 153 at
         120, 81 at 50, 59 at 10, 52 at 5.  An earlier sweep of the same cell read 252 ms
         at 145 and the same 58 at 10, so the wide end of this moves about a quarter with
@@ -672,7 +684,7 @@ class Cell:
         environment, the scene graph and every convex shell in it are read-only once a
         segment is being planned, so a worker points at the same ones.  A Bullet manager
         clone takes a reference to the shapes rather than a copy of them -- measured on
-        Path 4's cell, 11688 shells, a clone took 0.00 s, which a copy of 128 MB of
+        Path 4's cell, 11020 shells, a clone took 0.00 s, which a copy of 128 MB of
         geometry could not -- so what a worker costs in memory is its own broadphase
         proxies and its own caches, not a second cell.
 
@@ -1288,7 +1300,7 @@ class Cell:
         """Where the tool is for a joint state, in environment units, remembered.
 
         Forward kinematics here is not a matrix multiply: it pushes the joints into the
-        environment and rebuilds every link transform, the same load a collision test
+        state solver and rebuilds every link transform, the same load a collision test
         pays.  The optimisation passes ask this of the same handful of states over and
         over -- costing a linear move needs the tool's travel, and a route is rescored
         every time a candidate is drawn against it -- so on a leg that runs entirely under
@@ -1477,9 +1489,13 @@ def gun_at_welds(man: Manifest, radius: float, log=None) -> tuple[np.ndarray, fl
     gun's *throat* will pass through sits well outside any radius drawn around the weld,
     and refining by that radius refines the wrong side of the part.
 
-    The returned radius is the caller's plus the sampling spacing.  Sampling a surface can
-    only ever understate how close it comes, and that margin covers the understatement, so
-    the test stays conservative.
+    The returned radius is the caller's plus the final sampling spacing, as an allowance
+    for sampling understating how close the surface comes.  An allowance and not a bound:
+    thinning keeps one point per spacing-sized cube, so a dropped point can lie up to
+    ``spacing * sqrt(3)`` from the one kept for it; the cloud is thinned more than once --
+    at the gun, again once placed, and again at each coarsening below; and vertices are
+    not the whole surface.  What it errs on is how far refinement reaches, not what the
+    collision check tests.
     """
     spacing = max(radius * GUN_SAMPLE_FRACTION, GUN_SAMPLE_FLOOR)
     welds = [loc for loc in man.locators if loc.is_weld]
@@ -2169,7 +2185,15 @@ def build(man: Manifest, log=print, out_dir: str | None = None,
                 continue
             true_d = measured[(a, b)]
             base = clearance if (a, b) in obstacle else margin
-            if true_d < 0.0:
+            # What counts as a real overlap.  Against the parts, any at all.  Between the
+            # robot's own links, one past ``contact_ok_distance_mm``, which is exactly what
+            # that tolerance is for -- the line ``_relax_at_waypoints`` draws too.  It was 0
+            # for both from ad3bebf (2026-08-14), which added the obstacle clearance and in
+            # passing disabled every internal pair whose raw meshes touched at all: the gun
+            # against the base at ~7 mm, the very case this measurement exists to keep
+            # checked, lost its check for the whole run.
+            overlap = 0.0 if (a, b) in obstacle else margin
+            if true_d < overlap:
                 # Real geometry genuinely interpenetrates: a modelling problem, not
                 # something a margin should paper over.
                 if (a, b) in obstacle:
@@ -2180,7 +2204,7 @@ def build(man: Manifest, log=print, out_dir: str | None = None,
                     continue
                 disable.append((a, b))
                 log(f"  ACM: disabling {a} <-> {b} (exact overlap "
-                    f"{-true_d * 1000:.1f} mm)")
+                    f"{-true_d * 1000:.1f} mm, past the {-margin * 1000:.1f} mm tolerated)")
             elif true_d < base:
                 # Clear, but by less than the requested clearance.  The start pose is a
                 # given, so the pair keeps its check at the distance actually available

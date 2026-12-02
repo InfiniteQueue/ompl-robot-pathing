@@ -283,7 +283,7 @@ class SceneBuilder:
           self-collision reading is noise in every pose.
         * **every pair among the gun and the wrist it hangs off** -- the whole gun (body
           and moving electrode alike) plus the link the gun is bolted to and the link
-          before it.  The gun is *mounted* there, and swinging the tip through 200 mm of
+          before it.  The gun is *mounted* there, and swinging the tip through some 170 mm of
           travel inevitably brings it close to both, so those readings are a constant of
           the assembly; leaving them in makes the gun uncloseable in most poses.  The link
           driven by joint ``GUN_CLEAR_JOINT`` joins that group: the arm folds the gun back
@@ -291,8 +291,10 @@ class SceneBuilder:
           move is safe.
 
         Everything else the gun and the arm can hit -- the panels, the tooling, the rest
-        of the arm -- keeps its check, and cannot be waived later (see
-        :func:`weldpath.cell.build`).
+        of the arm -- keeps its check.  The panels and tooling can never be waived later
+        (see :func:`weldpath.cell.build`); a gun-to-arm pair can be, its margin loosened
+        where the raw meshes show the hulls over-reading, or the pair disabled outright
+        where the raw meshes overlap at the start pose.
         """
         def combinations(names, reason):
             names = sorted(set(names))

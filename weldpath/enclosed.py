@@ -32,10 +32,12 @@ sealed is a collision that will not be reported.  Two things hold that in check,
 neither is a substitute for looking at the output once:
 
 * The probe dilation uses 6-connectivity, whose repeated application grows a diamond
-  rather than a ball.  A diamond is contained in the ball of the same radius, so the
-  solid is grown by *less* than asked, air is left *more* connected than it truly is, and
-  the flood reaches further than the real probe would.  Every rounding here keeps
-  components alive.
+  rather than a ball.  A diamond is contained in the ball of the same radius, so off the
+  grid axes the solid is grown by *less* than asked and air is left *more* connected
+  than it truly is.  Not every rounding runs that way: the dilation is
+  ``ceil(probe / voxel)`` cells, up to a voxel more than asked along the axes, and a
+  rasterised surface is a voxel thick, so a passage within about a voxel of the probe's
+  own diameter can read as closed.  The voxel is this screen's error in both directions.
 * ``keep_extent`` refuses to drop anything above a given size whatever the flood says,
   and the count is reported rather than silently applied.
 """
@@ -130,8 +132,9 @@ def _rasterise(V: np.ndarray, F: np.ndarray, labels: np.ndarray, cell: float,
 
     Triangles are point-sampled rather than exactly overlap-tested against each cell.  At a
     sample spacing below half a cell a triangle cannot step over one, and this is a screen,
-    not the collision geometry -- an occasional extra cell costs nothing but a component
-    kept.  Sampling rates are grouped so the work stays vectorised: one fixed rate would
+    not the collision geometry.  An extra occupied cell is not free, though: it narrows the
+    air beside it, which can only seal more.  Sampling rates are grouped so the work stays
+    vectorised: one fixed rate would
     either miss a metre-wide fixture face or drown in samples for a millimetre-wide boss.
 
     Cells are recorded per component rather than one owner per cell.  Neighbouring

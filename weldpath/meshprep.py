@@ -142,9 +142,10 @@ def hull_fill(V: np.ndarray, tris: np.ndarray, weld: np.ndarray | None = None) -
 # triangles metres across yields a metres-wide hull whatever the cell is set to.
 # ``subdivide_to`` removes the floor by bisecting oversized triangles first.
 # How far past its own bounds a cell reaches when claiming triangles, as a fraction of the
-# cell. It exists so that two neighbouring hulls are not decided apart by round-off where
-# their faces are exactly coplanar, and so that a cell catching two near-collinear triangles
-# has enough points to hull. Both are numerical concerns, worth thousandths of a cell.
+# cell, for a caller that names none -- the command line passes ``--hull-cell-overlap``,
+# 0 by default.  It was meant to keep coplanar neighbours from being decided apart by
+# round-off and to give a cell catching two near-collinear triangles enough points to
+# hull; neither survived being measured -- see ``split_by_grid``.
 #
 # It is not what stops the surface being covered: a triangle lands in exactly one cell when
 # this is 0, and that cell's hull is built from its vertices, so the triangle is inside it
@@ -701,9 +702,11 @@ def decompose_to_obj(src: str, dst: str, scale: float, dedupe: bool = True,
     between the sampling planner timing out and solving in a few seconds.
 
     A third filter joins them when ``enclosed_probe`` is set: shells nothing of that radius
-    can reach from outside the link are dropped, which on assembled CAD is most of what the
-    file contains.  See :mod:`weldpath.enclosed` -- in particular for why this one can lose
-    a real collision where the other two cannot, and what ``enclosed_keep`` does about it.
+    can reach from outside the link are dropped -- a third of the components on the sample
+    gun body.  None of the three is collision-safe by construction: the first two discard
+    real shells by size and by count, on the assumption that what they drop sits inside
+    the bodies kept, and this one on a reachability screen.  See :mod:`weldpath.enclosed`
+    for how that screen errs, and what ``enclosed_keep`` does about it.
 
     ``bend_tolerance`` above 0 re-splits the grid pieces with :func:`split_bends` wherever a
     piece is thicker than that, so no hull bridges a bend in the sheet.  Only the pieces
@@ -732,8 +735,9 @@ def decompose_to_obj(src: str, dst: str, scale: float, dedupe: bool = True,
             keep_extent=enclosed_keep)
         if enclosed_dump and sealed:
             # What was discarded, written beside the kept geometry so a change of probe can
-            # be looked at rather than believed.  This filter removes real material, which
-            # none of the others do, so it is the one that has to be inspectable.
+            # be looked at rather than believed.  This filter removes real material on a
+            # judgement of reachability rather than of size, the one judgement here worth
+            # inspecting by eye.
             _write_groups(enclosed_dump, V, F,
                           [(np.unique(F[labels == lab]), F[labels == lab])
                            for lab in sorted(sealed)], scale, src)
@@ -952,7 +956,7 @@ def prepare(directory: str, mesh_rel_paths: dict[str, str], scale: float,
     into it; shells nothing that size can touch from outside are dropped before anything
     else looks at them.  Per link and off by default, because it is per link that the
     question makes sense -- a gun body is full of motors and a panel is not -- and because
-    it is the one filter here that can remove geometry a collision needed.
+    it can remove geometry a collision needed, as ``min_extent`` and ``max_shells`` can.
 
     ``merge_cells`` maps a link to the cell its far geometry is pooled and re-cut on, so
     one hull covers everything in a cell whatever solid it came from.  It is the only step

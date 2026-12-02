@@ -190,7 +190,7 @@ class Phase:
     ``kind`` is internal bookkeeping for the run log; it is not serialised, because the
     consumer's schema has no member for it.
     """
-    kind: str                       # freespace | approach | weld | depart
+    kind: str                       # weld | freespace | traverse
     motion: str                     # PTP | LIN
     states: list[np.ndarray]
     gun_opening_mm: float = 0.0
@@ -290,7 +290,7 @@ class ToolpathPlanner:
                  opening_resolution_mm: float = 1.0,
                  export_dir: str | None = None,
                  treeview: bool = True, treeview_max_poses: int = 1500,
-                 treeview_searches: int = 12,
+                 treeview_searches: int = 12, treeview_all: bool = False,
                  stand_off: bool = True,
                  recut_hulls: bool = True, recut_attempts: int = 3,
                  recut_floor_mm: float = 2.0,
@@ -396,10 +396,13 @@ class ToolpathPlanner:
         # Set when --export-collision-geometry is on: a pose that cannot be placed then
         # also writes the two links that blocked it, as they sat when it was rejected.
         self.export_dir = export_dir
-        # A segment that fails writes what its Cartesian search reached into the export
-        # directory, as something that can be opened and looked at.  See treeview; the cap
-        # is on how many nodes get a baked robot pose, those being most of the file.
-        self.treeview = bool(treeview)
+        # A segment that fails writes what its searches reached -- the Cartesian and joint
+        # trees -- into the study directory, as something that can be opened and looked
+        # at.  See treeview; the cap is on how many nodes get a baked robot pose, those
+        # being most of the file.  ``treeview_all`` writes the same for a segment whose
+        # search succeeded, and turns the view on by itself.
+        self.treeview_all = bool(treeview_all)
+        self.treeview = bool(treeview) or self.treeview_all
         self.treeview_max_poses = max(0, int(treeview_max_poses))
         self.treeview_searches = max(0, int(treeview_searches))
         self.keep_unrefined = keep_unrefined
@@ -517,7 +520,7 @@ class ToolpathPlanner:
         default, and 0 only ever had to be loose enough for the weld pose itself to place.
         So the searches were told the whole transit could graze a panel, explored a region
         that wide, and had the result taken back afterwards by the scoped relaxation --
-        which lives on ``Cell.in_collision`` in Python, where the planners cannot see it.
+        which lived on ``Cell.in_collision`` in Python, where the planners could not see it.
         One Path 3 segment refused 3698 states that way: every one is search effort spent
         inside a region the cell was never going to accept.  That rule is gone and this is
         what stands in its place -- the planners are handed this margin and judged against
@@ -998,11 +1001,12 @@ class ToolpathPlanner:
             stagetrace.section(f"segment {a.name} -> {b.name} [{index + 1}/{len(pairs)}]")
             if self.treeview:
                 treetrace.start(self.treeview_searches)
-            # One clock for the segment, which is both what the search may spend and
-            # what the segment took.  Started out here rather than inside _plan_pair so
-            # that everything the segment does counts against it -- placing the weld,
-            # searching for a fallback pose, the refinement -- and so that a segment that
-            # never reached a transit still reports a time.
+            # One clock for the segment's search, which is both what the search may spend
+            # and what the segment is reported as taking.  Started out here rather than
+            # inside _plan_pair so that everything the search does counts against it --
+            # searching for a fallback pose included -- and so that a segment that never
+            # reached a transit still reports a time.  The refinement is not on it: that
+            # runs later, in _refine_pending, once every segment has been searched.
             deadline = Deadline(self.segment_seconds)
             spent = 0.0
             try:
@@ -1014,13 +1018,18 @@ class ToolpathPlanner:
                     pending[len(segments)] = self._plan_pair(
                         a, b, anchors, deadline, final=index == len(pairs) - 1)
                 spent = deadline.spent
+                if self.treeview_all:
+                    # Now, while the trees are still held: ``finally`` lets them go, and
+                    # keeping every segment's until the refinement had run would hold a
+                    # whole study's searches at once.
+                    self._write_view(a, b, anchors, None)
             except PlanningError as exc:
                 # Read before the diagnostic view is written, that being a file write and
                 # not search: a figure including it would read as the budget overrun.
                 spent = deadline.spent
                 seg.error = str(exc)
                 self.log(f"    ! {exc}")
-                self._write_failure_view(a, b, anchors, str(exc))
+                self._write_view(a, b, anchors, str(exc))
             finally:
                 treetrace.stop()
                 self.log(f"    segment {a.name} -> {b.name} planned in {_took(spent)}")
@@ -1340,10 +1349,13 @@ class ToolpathPlanner:
         self._adopt(self.cell.rebuild(swap))
         return True
 
-    def _write_failure_view(self, a: Locator, b: Locator, anchors, failure: str) -> None:
-        """Write the failed segment's search out as something that can be looked at.
+    def _write_view(self, a: Locator, b: Locator, anchors,
+                    failure: str | None) -> None:
+        """Write a segment's search out as something that can be looked at.
 
-        Written whatever the segment failed on, which is why the endpoints are allowed to
+        ``failure`` is why the segment failed, or ``None`` for one whose search succeeded,
+        which is only written under ``--treeview-all``.  A failed segment is written
+        whatever the segment failed on, which is why the endpoints are allowed to
         be missing: a segment can fail because a locator never placed, and then there is no
         transit and no tree, only the cell and the reason.  ``treeview`` writes what exists.
 
@@ -1522,8 +1534,8 @@ class ToolpathPlanner:
         # Planning may have used a weld pose backed off from the panel; the program has to
         # name the weld where the study put it, so those waypoints go back.  Done after
         # validation because this last step is the gun deliberately closing on the part.
-        # This only rewrites the weld, depart and approach phases, which the unrefined copy
-        # holds by reference rather than by value, so it lands on both at once.
+        # This only rewrites the weld phases, which the unrefined copy holds by reference
+        # rather than by value, so it lands on both at once.
         self._restore_weld_poses(a, phases, qa)
 
         # A weld the tour ends on is never any segment's ``a``, so it never gets a phase of

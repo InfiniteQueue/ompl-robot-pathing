@@ -10,7 +10,8 @@ live in `docs/findings.md` and are not binding — see **Reference material** be
 - **There is no scipy.** `numpy` and `tesseract_robotics` are there; assume nothing else.
 - Repository files are **CRLF** and `core.autocrlf=true`. A file written with LF endings
   shows up as wholly rewritten.
-- Entry point is `main.py`; `tools/cellsweep.py` is the only other script.
+- Entry point is `main.py`; `tools/cellsweep.py` is the only other script, apart from the
+  two tests.
 - Shell is PowerShell by default, with Bash available. They take different syntax.
 
 ## Tests
@@ -27,9 +28,10 @@ so neither wants a cell or a study and both finish well inside a second.
 There is no runner and no framework: each prints what it found, exits non-zero, and says
 what broke.
 
-**Everything else is untracked.** About forty-five `*_test.py` files exist, all of them
-inside session scratchpad directories under `%TEMP%\claude\...`, which are temporary and
-per-session. Anything written there is gone as far as the next session is concerned, and
+**Everything else is untracked.** Other `*_test.py` files exist only inside session
+scratchpad directories under `%TEMP%\claude\...` -- ten on 2026-11-26, about forty-five
+at one point -- which are temporary and per-session. Anything written there is gone as far
+as the next session is concerned, and
 `docs/findings.md` refers to suites — `tree_test`, `recut_test` — that cannot be run
 from a clean checkout.
 
@@ -51,12 +53,16 @@ meant to hold a guarantee over time, it has to be committed, as that one was.
 
 - Ask before any test expected to take longer than **three minutes**.
 - A recorded search can be stepped through instead of re-run. `plan_joint` and
-  `plan_cartesian` each build their generator with `np.random.default_rng(budget.seed)`
-  and draw from nothing else, so a seed replays a search exactly: reconstruct the draw
-  sequence and iteration *k* is the configuration the tree aimed at on its *k*th sample.
-  Geometry changes only where an extend stopped, never what it was reaching for. The seed
-  is in the log line and in each solve entry of a `.treedata.js`, so two searches reading
-  the same seed asked the same question whatever their labels say.
+  `plan_cartesian` each build their generator with `np.random.default_rng(budget.seed)`.
+  `plan_joint` draws the same amount from it every iteration and from nothing else, so
+  for the joint tree a seed replays a search exactly: reconstruct the draw sequence and
+  iteration *k* is the configuration the tree aimed at on its *k*th sample. Geometry
+  changes only where an extend stopped, never what it was reaching for. **Not so for
+  `plan_cartesian`:** `cartesian._steer` draws `branch_seeds` scattered IK seeds from the
+  same generator whenever an extend's continuing solve fails, so after the first such
+  failure its later samples depend on the geometry and the gun opening as well. The seed
+  is in the log line and in each solve entry of a `.treedata.js`; two joint searches
+  reading the same seed asked the same question whatever their labels say.
 - Report what the run actually did. If it failed, say so with the output; if a step was
   skipped, say that.
 
@@ -73,7 +79,7 @@ Three documents, and they are not equivalent:
 | | what it is |
 |---|---|
 | `MANUAL.md` | the internals manual, gitignored and local. Written for the author, not for Claude. Its section headings carry line numbers, which drift. |
-| `README.md` | the user-facing manual. 59 of its 61 commits are Claude's, so it is not an independent source. |
+| `README.md` | the user-facing manual. 64 of its 66 commits are Claude's (counted 2026-11-26), so it is not an independent source. |
 | `docs/findings.md` | a dated log of measurements and decisions. These may become outdated quickly. **Not a specification.** |
 
 `docs/findings.md` was this file until 2026-11-13, which meant it arrived as standing

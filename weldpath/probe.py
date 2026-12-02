@@ -191,6 +191,23 @@ def report(env, man, spec: str, log=print) -> None:
     _provenance(man, blocking, log)
 
 
+def _focus_radius(settings: list) -> float:
+    """The focus radius a cache entry's settings record, or 0 where it has none.
+
+    ``meshprep.prepare`` appends optional entries after the five fixed ones, each tagged,
+    and the radius is the number written immediately before the ``"abs"`` tag.  It used to
+    be taken as the first number after the fixed five -- which, wherever a cell was in
+    play, was the ``"ovl"`` entry's overlap, 0 by default, so every refined link read as
+    having no focus radius at all.
+    """
+    try:
+        at = settings.index("abs")
+    except ValueError:
+        return 0.0
+    radius = settings[at - 1] if at >= 1 else None
+    return float(radius) if isinstance(radius, (int, float)) else 0.0
+
+
 def _provenance(man, links: set[str], log=print) -> None:
     """What the decomposition actually did to the links implicated, from the cache index."""
     path = os.path.join(man.directory, meshprep.CACHE_DIRNAME, "index.json")
@@ -207,7 +224,7 @@ def _provenance(man, links: set[str], log=print) -> None:
         settings = entry.get("settings", [])
         cell = settings[3] if len(settings) > 3 else "?"
         fill = settings[4] if len(settings) > 4 else "?"
-        radius = next((s for s in settings[5:] if isinstance(s, (int, float))), 0)
+        radius = _focus_radius(settings)
         log(f"  {name}: {stats.get('shells')} shells -> {stats.get('shells_kept')} kept, "
             f"{stats.get('shells_refined')} refined at a {cell} mm cell, fill gate {fill}"
             + (f", focus radius {radius} mm" if radius else ", no focus radius"))

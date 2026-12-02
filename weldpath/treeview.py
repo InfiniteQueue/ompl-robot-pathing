@@ -1,7 +1,7 @@
-"""Write a failed segment's search trees out as something that can be looked at.
+"""Write a segment's search trees out as something that can be looked at.
 
-Called only when a segment has failed, from :meth:`weldpath.toolpath.ToolpathPlanner.run`,
-with whatever :mod:`weldpath.treetrace` kept.  Three files land in the study directory --
+Called from :meth:`weldpath.toolpath.ToolpathPlanner.run` when a segment has failed, and
+under ``--treeview-all`` when its search succeeded too, with whatever :mod:`weldpath.treetrace` kept.  Three files land in the study directory --
 the one the manifest was read from, which is the one directory this program is always
 given:
 
@@ -44,7 +44,10 @@ exists to avoid.  So the pose and the edge are derived *here*, from ``q``, by
 the validated one: the chord's stations at ``check_step`` are the same arithmetic
 ``jointtree._steer`` did, so they are the same points.  What the viewer is told is the
 ``kind`` per search, because the same drawn line means a straight tool move in one and a
-joint chord in the other.
+joint chord in the other.  One exception to "the same points": an extend that carried on
+past its reach to clear the stop band (``JointBudget.band_overshoot_rad``) is re-derived
+at the spacing its own length gives, which can differ from the one ``_steer`` walked --
+the same chord at the same check step, but not always the same stations.
 
 The pose budget is therefore shared.  ``max_poses`` is a **total** over every tree in the
 file, apportioned by node count in :func:`_share`, not a limit each tree gets to itself: a
@@ -69,8 +72,8 @@ FORMAT = "weldpath-treeview/2"
 SRC = "treeview.js"
 APP = "weldpath-treeview.js"
 
-# Rounding for what goes in the file.  Positions land in manifest units, so 1 decimal is a
-# tenth of a millimetre on this cell; rotations are unit quaternions, where 5 decimals is
+# Rounding for what goes in the file.  Positions land in manifest units, so 2 decimals is a
+# hundredth of a millimetre on this cell; rotations are unit quaternions, where 5 decimals is
 # far finer than anything the geometry is known to.  It is worth being deliberate about:
 # the baked poses are most of the file, and JSON spends a character per digit.
 _POS_DP = 2
@@ -146,7 +149,7 @@ def _geometry(cell, man, log) -> dict:
 
 
 def _bake(cell, man, q: np.ndarray, links: list[str]) -> dict:
-    """Where every moving link sits at ``q``, plus what the tool reads there.
+    """Where every moving link sits at ``q``.  The clearance there is read by the caller.
 
     One state load for the whole set rather than a forward-kinematics call per link:
     setting a state computes every link transform, so asking per link pays for that
@@ -231,10 +234,12 @@ def _edge_states(node, parent_q, step: float) -> list:
     the stations along it are ``a + (b - a) * k / n`` for ``n = ceil(max|b - a| / step)``,
     which is the arithmetic its ``_steer`` did.  At the same ``step`` that gives the same
     ``n`` and the same points -- including for an extend that was cut short, since the node
-    sits at a station and a prefix of a grid at this spacing is a grid at this spacing.  So
-    this is the edge that was checked and not a line drawn between its ends, which is the
-    whole difference worth seeing: the chord bows through tool space, and where it bows is
-    where the gun went.
+    sits at a station and a prefix of a grid at this spacing is a grid at this spacing.
+    Not for an extend that overshot its reach to clear the stop band: past its reach the
+    station count stops matching ``ceil(span / step)``, so the same chord is redrawn at a
+    slightly different spacing.  Either way this is the chord that was checked and not a
+    line drawn between its ends, which is the whole difference worth seeing: the chord
+    bows through tool space, and where it bows is where the gun went.
     """
     chain = getattr(node, "chain", None)
     if chain is not None and len(chain):
@@ -324,6 +329,12 @@ def _chord(cell, man, qa: np.ndarray, qb: np.ndarray, links: list[str],
     return {"q": out_q, "tcp": out_tcp, "clearance": out_clr, "pose": out_pose}
 
 
+def _note_opening(entry: dict, opening) -> None:
+    """Put a gun opening in ``entry``, or nothing where there is none to name."""
+    if opening is not None:
+        entry["gun_opening_mm"] = round(float(opening), 3)
+
+
 def write_app(directory: str, log=print) -> str | None:
     """Put the viewer itself in ``directory``, overwriting an older copy.
 
@@ -339,11 +350,13 @@ def write_app(directory: str, log=print) -> str | None:
     return dst
 
 
-def write(cell, man, directory: str, *, segment: str, failure: str,
+def write(cell, man, directory: str, *, segment: str, failure: str | None,
           qa, qb, check_step: float, kept=None, searches: int = 0, dropped: int = 0,
           opening=None, max_poses: int = 0, chord_samples: int = 24,
           log=print) -> str | None:
-    """Write one failed segment's viewer files.  Returns the HTML to open, or ``None``.
+    """Write one segment's viewer files.  Returns the HTML to open, or ``None``.
+
+    ``failure`` is why the segment failed, or ``None`` where its search succeeded.
 
     ``kept`` is every search :mod:`weldpath.treetrace` held, in the order it was offered;
     ``searches`` and ``dropped`` are how many were offered and how many the limit turned
@@ -367,6 +380,8 @@ def write(cell, man, directory: str, *, segment: str, failure: str,
             "format": FORMAT,
             "segment": segment,
             "failure": failure,
+            # Additive: a file without it is a failure view, as every older file is.
+            "planned": failure is None,
             "units": man.units,
             "searches": searches,
             "dropped": dropped,
@@ -389,7 +404,11 @@ def write(cell, man, directory: str, *, segment: str, failure: str,
         # a locator has none -- that is what it failed on -- and the file is written anyway,
         # so this cannot be allowed to be the thing that stops it.
         if qa is not None and qb is not None:
-            data["chord"] = _chord(cell, man, qa, qb, links, chord_samples)
+            # At the segment's arrival opening, and saying which: the chord has no
+            # search of its own to take one from.
+            with cell.gun_opening(opening):
+                data["chord"] = _chord(cell, man, qa, qb, links, chord_samples)
+                _note_opening(data["chord"], cell.opening_mm())
         # Flattened to trees before the budget is split, so the apportionment is one call
         # over the whole file rather than a budget handed down and divided twice.
         flat = []
@@ -412,10 +431,11 @@ def write(cell, man, directory: str, *, segment: str, failure: str,
                 "nodes": int(len(search.start.nodes) + len(search.goal.nodes)),
             }
             # **The seed, which is the one field that says whether two searches here asked
-            # the same question.**  Each is deterministic in it -- ``plan_joint`` and
-            # ``plan_cartesian`` both build their generator from it and draw from nothing
-            # else -- so two rows reading one seed drew the same configurations in the same
-            # order and differ only in where the geometry stopped them.  The labels cannot
+            # the same question.**  Each is deterministic in it.  Two joint-tree rows
+            # reading one seed drew the same configurations in the same order and differ
+            # only in where the geometry stopped them; two Cartesian rows agree only up to
+            # the first extend whose continuing solve failed, ``cartesian._steer`` then
+            # drawing scattered IK seeds from the same generator.  The labels cannot
             # say that: a leg retried at eight gun openings is eight callers each counting
             # its own runs from one, so all eight label themselves "run 1".
             #
@@ -425,11 +445,17 @@ def write(cell, man, directory: str, *, segment: str, failure: str,
             seed = getattr(search, "seed", None)
             if seed is not None:
                 entry["seed"] = int(seed)
+            _note_opening(entry, getattr(search, "opening", None))
             data["solves"].append(entry)
         for (s, name, tree), share in zip(flat, shares):
-            data["trees"].append({"solve": s, "name": name,
-                                  **_tree(cell, man, tree, links, share,
-                                          check_step, log)})
+            # **Each tree is read back at the opening it was searched at.**  The baked
+            # poses, the clearances and a joint tree's tool path all move with the gun,
+            # and at any one opening for the whole file they would show contacts a search
+            # never saw and clearances it never had.
+            with cell.gun_opening(getattr(kept[s], "opening", None)):
+                data["trees"].append({"solve": s, "name": name,
+                                      **_tree(cell, man, tree, links, share,
+                                              check_step, log)})
         baked = sum(sum(1 for p in t["pose"] if p is not None) for t in data["trees"])
         if data["solves"]:
             kinds = data["kinds"]

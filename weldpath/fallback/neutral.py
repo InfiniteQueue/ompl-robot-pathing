@@ -3,8 +3,9 @@
 A neutral pose is a *set* of joint configurations rather than a single one: it fixes some
 joints, constrains one to stay out of a band, and says nothing at all about the rest.  So
 "the nearest neutral pose" to a given configuration is a projection onto that set, not a
-lookup, and it is cheap -- each condition touches its own joint and nothing couples them,
-so the nearest point is found joint by joint with no search.
+lookup, and it is cheap -- each condition touches its own joint, and the one dependency
+between them (joint 3's target is read against joint 2, below) is settled by the order
+they are applied in, so the nearest point is found joint by joint with no search.
 
 Everything about the definition lives here, in ``CONDITIONS``.  Changing what neutral
 means is meant to be an edit to that list and nothing else: the projection and the search

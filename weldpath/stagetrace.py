@@ -11,8 +11,9 @@ and the cell's clearance cache is warmed by it.
 
 The one thing recorded about what happened *inside* a pass is its convergence, as a single
 ``progress`` note ahead of the stage it produced: each attempt that was kept, when, and
-what the route cost after it.  Both timed passes spend their budget in full, so this is
-the only place that says how much of a budget was still buying anything.
+what the route cost after it.  Both timed passes spend their budget in full unless the
+shortcut runs out of spans to try, so this is the only place that says how much of a
+budget was still buying anything.
 
 **A thread may write to a buffer instead of the file, and that is what lets refinements
 run at once.**  This is one stream with no locking, and a stage is one write per waypoint
@@ -71,7 +72,7 @@ One block per route handed to refinement, one table per stage.  Columns:
   idx     position in this stage's list
   src     * where the point is one of the solver's own states (solver and densify
           stages only; blank elsewhere, since the passes do not keep that mapping)
-  near    N when the point reads inside the linear band (always . when the gate refused)
+  near    N when the point reads inside the linear band (always . when the band is off)
   clr     clearance to the static objects in mm, saturating at the probe distance
   pen     clearance penalty factor at the point
   j5      S when joint 5 is inside the stop band
@@ -82,7 +83,8 @@ One block per route handed to refinement, one table per stage.  Columns:
           turn number), tool travel, largest joint delta in degrees (the --check-step-deg
           measure), and stop-to-stop time in seconds under that profile
 Each stage ends with a summary: move counts by profile, total stop-to-stop time, tool
-travel, and the furthest the tool gets from the straight line between the route's ends.
+travel, the furthest the tool gets from the straight line between the route's ends, and
+how many of the points read near and how many sit in the stop band.
 """
 
 
