@@ -24,17 +24,18 @@ from . import meshprep
 from . import stagetrace
 from . import treetrace
 from .cell import PROBE_EPSILON_MM, STOP_BAND_JOINT, Cell
-from .manifest import Locator, Manifest
+from .manifest import Locator, Manifest, flexible_locators
+from .configuration import ArmBranches, Taught, taught as taught_configuration
 from .cartesian import CartesianBudget
 from .jointtree import JointBudget
 from .fallback import FallbackFinder
 from .penalty import GunPreference
 from . import parallel
 from .planning import (DEFAULT_FINISH_ATTEMPTS, LIN, PTP, Deadline, LinearZone,
-                       MotionModel, OmplBudget, PlanningError,
+                       MotionModel, PlanningError, SamplerBudget,
                        Relocation, StandOff, opening_cap, snap_opening, unique_openings,
-                       plan_freespace, _flatten, _refine_runs, _stop_cost,
-                       validate)
+                       plan_freespace, _flatten, _refine_chain, _same_opening,
+                       _split_runs, _stop_cost, _verify_runs, rotation_angle, validate)
 
 
 
@@ -43,6 +44,18 @@ from .planning import (DEFAULT_FINISH_ATTEMPTS, LIN, PTP, Deadline, LinearZone,
 # and one much finer would pay for a cut well past the point the refusal is answered.  The
 # hull shrinks with every step, so this converges on its own and the floor is what stops it.
 RECUT_FRACTION = 0.5
+
+# How far a taught configuration's joint values may put the tool from the location they
+# were solved for before the run says they do not describe it.  The study's robot and this
+# cell's agree to about 0.1 mm on Path 1, so these are loose against that and tight against
+# joint values that belong to some other pose.
+TAUGHT_MISMATCH_MM = 1.0
+TAUGHT_MISMATCH_DEG = 0.5
+
+
+def _mm(opening: float | None) -> str:
+    """A gun opening for a log line, where ``None`` is a cell with no gun joint."""
+    return "no gun state" if opening is None else f"{opening:g} mm"
 
 
 def _took(seconds: float) -> str:
@@ -58,6 +71,21 @@ def _took(seconds: float) -> str:
     return f"{seconds:.1f}s ({seconds / 60:.1f} min)"
 
 
+def _fixed_neighbours(locators: list[Locator], flexible: set[str]
+                      ) -> tuple[dict[str, Locator], dict[str, Locator]]:
+    """The nearest fixed locator before and after each flexible one, by name."""
+    before: dict[str, Locator] = {}
+    after: dict[str, Locator] = {}
+    for order, out in ((locators, before), (locators[::-1], after)):
+        fixed = None
+        for loc in order:
+            if loc.name in flexible:
+                out[loc.name] = fixed
+            else:
+                fixed = loc
+    return before, after
+
+
 @dataclass(frozen=True)
 class _Blocked:
     """A locator a hull refused: which pair, which hull on each side, how deep, where.
@@ -65,6 +93,9 @@ class _Blocked:
     ``distance`` and ``q`` are in environment units, as the cell reports them.  The pose is
     the one the diagnosis measured, which is a solution taken without the collision check:
     the collision-free solve returned nothing, so there is no better pose to name.
+
+    ``clearance`` is the obstacle clearance the locator was being placed against, read
+    while it was in force: a weld's, a flexible via's group's, or the cell's own.
     """
     locator: str
     opening: float
@@ -72,6 +103,7 @@ class _Blocked:
     hulls: tuple[int, int]
     distance: float
     q: np.ndarray
+    clearance: float
 
 
 @dataclass
@@ -205,7 +237,7 @@ class Segment:
     target: str
     phases: list[Phase] = field(default_factory=list)
     error: str | None = None
-    # The same motion with each freespace transit as the sampling planner returned it,
+    # The same motion with each freespace transit as its search returned it,
     # before shortcutting and reduction. The linear phases are shared with ``phases``,
     # since nothing optimises those. Only populated when it is asked for.
     raw_phases: list[Phase] = field(default_factory=list)
@@ -262,7 +294,7 @@ NEAR_PANEL_HEADROOM_MM = PROBE_EPSILON_MM
 
 class ToolpathPlanner:
     def __init__(self, cell: Cell, man: Manifest, *,
-                 ompl: OmplBudget | None = None,
+                 sampling: SamplerBudget | None = None,
                  cartesian: CartesianBudget | None = None,
                  joint: JointBudget | None = None,
                  fallback_runs: int = 0, relocate: Relocation | None = None,
@@ -272,8 +304,7 @@ class ToolpathPlanner:
                  gun: GunPreference | None = None, retune_openings: int = 0,
                  fallback_mm: float = 100.0, fallback_step_mm: float = 40.0,
                  fallback_poses: int = 2,
-                 segment_length: float = 0.02, check_step_deg: float = 3.0,
-                 continuous_check: bool = False,
+                 check_step_deg: float = 3.0,
                  shortcut_seconds: float = 2.0, polish_seconds: float = 5.0,
                  near_panel_mm: float = 0.0, linear_speed_mm_s: float = 0.0,
                  linear_crossing_penalty_s: float = 0.0,
@@ -290,7 +321,7 @@ class ToolpathPlanner:
                  opening_resolution_mm: float = 1.0,
                  export_dir: str | None = None,
                  treeview: bool = True, treeview_max_poses: int = 1500,
-                 treeview_searches: int = 12, treeview_all: bool = False,
+                 treeview_searches: int = 0, treeview_all: bool = False,
                  stand_off: bool = True,
                  recut_hulls: bool = True, recut_attempts: int = 3,
                  recut_floor_mm: float = 2.0,
@@ -298,17 +329,13 @@ class ToolpathPlanner:
         self.cell = cell
         self.man = man
         self.log = log
-        self.ompl = ompl or OmplBudget()
-        # Only ever reached when the sampling planner's first phase came back empty, and
-        # only where the near-panel band is in force.  A cell whose transits solve never
-        # pays for it.
+        # How many joint-tree runs a transit gets, and how long each may search.
+        self.sampling = sampling or SamplerBudget()
+        # Only where the near-panel band is in force; ranked against the joint tree's
+        # routes.
         self.cartesian = cartesian
-        # Set, the sampling planner's slot is run by ``weldpath.jointtree`` instead of
-        # OMPL -- ``--joint-tree``.  It replaces that planner rather than joining the
-        # candidate set: the two answer the same question over the same state space, so
-        # running both would spend one budget twice.  The Cartesian tree is untouched and
-        # still ranked against whatever this returns.
-        self.joint = joint
+        # How the joint tree searches: ``weldpath.jointtree``.  ``None`` is its defaults.
+        self.joint = joint or JointBudget()
         self.fallback_runs = fallback_runs
         # Wall clock for one segment's search.  Every budget below it bounds a part of the
         # search and they multiply, so this is what bounds a segment that has no route at
@@ -335,8 +362,6 @@ class ToolpathPlanner:
         # How far the shortcut and polish passes displace a waypoint when they try
         # relocating one, and how the distance is drawn between those bounds.
         self.relocate = relocate or Relocation()
-        self.segment_length = segment_length
-        self.continuous_check = bool(continuous_check)
         self.check_step = np.deg2rad(check_step_deg)
         self.shortcut_seconds = shortcut_seconds
         self.polish_seconds = polish_seconds
@@ -434,6 +459,36 @@ class ToolpathPlanner:
         self.start_q = man.start_q(cell.joint_names)
         # Gun opening each locator turned out to be reachable at, filled in by run().
         self.openings: dict[str, float] = {}
+        # Vias the refinement may move but not delete; see manifest.flexible_locators.
+        self.flexible, self._flexible_ignored = flexible_locators(man)
+        # The fixed locator either side of each flexible via, which the margins it is
+        # placed, searched and refined to are read from -- see _span_clearance.  Never
+        # missing for a flexible via: the first and last locators are always fixed.
+        self._fixed_before, self._fixed_after = _fixed_neighbours(man.locators,
+                                                                  self.flexible)
+        # No path search: see _given_pair.
+        self.refine_only = bool(man.refine_only)
+        # Locators taught a configuration, and what holding each to it means -- or, as a
+        # string, why it cannot be, which fails it at placement.  See _solve.
+        self.arm: ArmBranches | None = None
+        self.taught: dict[str, Taught | str] = {}
+        configured = [loc for loc in man.locators if loc.configuration is not None]
+        if configured:
+            try:
+                self.arm = ArmBranches(cell, man)
+            except ValueError as exc:
+                for loc in configured:
+                    self.taught[loc.name] = f"its configuration cannot be read: {exc}"
+            else:
+                for loc in configured:
+                    try:
+                        self.taught[loc.name] = taught_configuration(
+                            loc, self.arm, cell, cell.joint_names)
+                    except ValueError as exc:
+                        self.taught[loc.name] = str(exc)
+        # How far each flexible via ended up from where it was placed, in mm and degrees,
+        # filled in by _refine_pending for the ones that moved.
+        self.flexible_moves: dict[str, tuple[float, float]] = {}
         # Poses to route a difficult transit through are searched for per transit and only
         # when one is needed; see weldpath.fallback and _fallback_for.
         self._fallback_args = dict(fallback_mm=fallback_mm, step_mm=fallback_step_mm,
@@ -476,7 +531,31 @@ class ToolpathPlanner:
             return self.fallback.pair(qa, qb, a.pose_world, b.pose_world)
         return find
 
-    def _clearance_for(self, *locators: Locator, anchors: dict | None = None):
+    def _span_clearance(self, a: Locator, b: Locator, anchors: dict | None = None,
+                        quiet: bool = False):
+        """Clearance context for the stretch from ``a`` to ``b``, read off its fixed ends.
+
+        A flexible via is not an end of anything: it is a hint about where a transit
+        between two fixed locators should go, and the refinement treats it as one.  So
+        everything that touches one -- placing it, searching a segment to or from it,
+        refining its group -- works to the margin of a transit between the fixed locators
+        either side, :meth:`_clearance_for` of those.  ``a`` and ``b`` stand for
+        themselves where they are fixed, so with no flexible vias this is exactly
+        :meth:`_clearance_for` of the two.
+
+        **Why it matters.**  A path this program wrote, read back with its vias marked
+        flexible, has vias that were only ever held to the weld's earned margin, on the
+        transit to or from a weld.  Judged as vias, against the cell's own
+        ``--obstacle-clearance-mm``, they refused to place and failed both segments beside
+        them; and a segment searched to the cell's figure could not end on one, nor be
+        refined in a group that works to another.
+        """
+        start = self._fixed_before.get(a.name, a)
+        end = self._fixed_after.get(b.name, b)
+        return self._clearance_for(start, end, anchors=anchors, quiet=quiet)
+
+    def _clearance_for(self, *locators: Locator, anchors: dict | None = None,
+                       quiet: bool = False):
         """Clearance context for work that touches these locators.
 
         A move with a weld at either end is governed by the weld clearance: the gun has to
@@ -507,9 +586,9 @@ class ToolpathPlanner:
         if anchors is None:
             return self.cell.clearance(self.weld_clearance)
         return self.cell.clearance(
-            self._earned_weld_clearance(locators, welds, anchors))
+            self._earned_weld_clearance(locators, welds, anchors, quiet=quiet))
 
-    def _earned_weld_clearance(self, locators, welds, anchors) -> float:
+    def _earned_weld_clearance(self, locators, welds, anchors, quiet: bool = False) -> float:
         """The margin this leg's own weld poses have earned, in scene units.
 
         ``--weld-shift-mm`` backs every weld locator off its panel before planning and the
@@ -599,7 +678,7 @@ class ToolpathPlanner:
             return flat
         earned = (worst - self.weld_clearance_slack_mm) * self.man.scale
         margin = min(ceiling, max(flat, earned))
-        if margin > flat:
+        if margin > flat and not quiet:
             # Only the openings that contributed a reading, the others having been
             # skipped as penetrations -- naming one the leg cannot be flown at would
             # misreport where the figure came from.
@@ -688,13 +767,16 @@ class ToolpathPlanner:
         blocking pair and its depth turns a modelling artefact into something obvious,
         since convex hulls over-report contact badly on the C-shaped castings here.
         """
-        q = self.cell.solve_pose(loc.pose_world, [seed, self.start_q],
-                                 require_collision_free=False)
+        q = self._solve(loc, loc.pose_world, seed, require_collision_free=False,
+                        avoid_stop_band=False)
         # Measured off this pose rather than a third solve of its own: the collision-free
         # solve returned nothing to measure, and this is the same pose the pair below is
         # named from, so the two lines describe one state.
         self._report_clearance(loc, q, opening, placed=False)
         if q is None:
+            if loc.name in self.taught:
+                return ("no inverse-kinematics solution inside the joint limits in its "
+                        "taught configuration")
             return "no inverse-kinematics solution inside the joint limits"
         hits = self.cell.contacts(q)
         if not hits:
@@ -705,7 +787,8 @@ class ToolpathPlanner:
         # the one place the blocking pair, the hull within each link and the pose are all
         # in hand at the same time.
         self.blocks.append(_Blocked(loc.name, float(opening), (a, b), hit.hulls,
-                                    float(worst), np.array(q, dtype=float)))
+                                    float(worst), np.array(q, dtype=float),
+                                    float(self.cell.obstacle_clearance)))
         more = f" (+{len(hits) - 1} more)" if len(hits) > 1 else ""
         # Where the contact sits, said in the frame the reader is looking at: the TCP's
         # own axes are the ones the approach and the lead-in are defined along, so "40 mm
@@ -737,17 +820,57 @@ class ToolpathPlanner:
             self.log(f"      could not write the blocking geometry: "
                      f"{type(exc).__name__}: {exc}")
 
-    def _solve_locator(self, loc: Locator, seed: np.ndarray) -> tuple[np.ndarray, float]:
-        """Joint solution for a locator, plus the gun opening it was reached at."""
+    def _solve(self, loc: Locator, pose: np.ndarray, seed: np.ndarray,
+               require_collision_free: bool = True,
+               avoid_stop_band: bool = True) -> np.ndarray | None:
+        """A joint state standing ``loc``'s robot at ``pose``, or None.
+
+        The one inverse-kinematics call every placement goes through -- the locator's own
+        pose, each stand-off and each gun opening tried, and the diagnosis of a refusal.
+
+        A locator with no configuration is solved as it always was: nearest the seed and
+        the start state, scattered seeds exposing the other branches.  **One taught a
+        configuration is solved from its taught joint values alone**, with no scattered
+        seeds, and the answer is kept only if it is in the configuration -- see
+        :mod:`weldpath.configuration`.  A pose has one solution per configuration, so
+        there is no other to fall back on: if that one is blocked the locator is, which is
+        the study's to answer, and offering a different arm instead would be ignoring it.
+        """
+        held = self.taught.get(loc.name)
+        if held is None:
+            return self.cell.solve_pose(pose, [seed, self.start_q],
+                                        require_collision_free=require_collision_free,
+                                        avoid_stop_band=avoid_stop_band)
+        if isinstance(held, str):
+            return None
+        q = self.cell.solve_pose(pose, [held.q], require_collision_free=require_collision_free,
+                                 branch_seeds=0, avoid_stop_band=avoid_stop_band)
+        if q is None or not held.holds(self.arm, self.cell, q):
+            return None
+        return q
+
+    def _solve_locator(self, loc: Locator, seed: np.ndarray,
+                       anchors: dict | None = None) -> tuple[np.ndarray, float]:
+        """Joint solution for a locator, plus the gun opening it was reached at.
+
+        Placed against :meth:`_span_clearance` of the locator alone: its own margin where
+        it is fixed, and its group's where it is a flexible via.  ``anchors`` are the
+        states placed so far, which a flexible via between welds earns its margin from;
+        without them it gets the weld rule's declared figure, as a weld itself does.
+        """
+        held = self.taught.get(loc.name)
+        if isinstance(held, str):
+            raise PlanningError(f"cannot place the robot at locator '{loc.name}' in its "
+                                f"taught configuration -- {held}")
         problems = []
         # Snapshot: an inner stand-off sweep replaces ``pose_world`` on success, and the
         # opening search has to start from the stand-off the study asked for rather than
         # from wherever a failed attempt left the pose.
         full_shift = np.array(loc.pose_world, dtype=float)
         for opening in self._locator_openings(loc):
-            with self._clearance_for(loc), self.cell.gun_opening(opening):
-                q = self.cell.solve_pose(loc.pose_world, [seed, self.start_q],
-                                         avoid_stop_band=True)
+            with self._span_clearance(loc, loc, anchors, quiet=True), \
+                    self.cell.gun_opening(opening):
+                q = self._solve(loc, loc.pose_world, seed)
                 searched = ""
                 if q is None and self.stand_off_search and loc.pose_world_import is not None:
                     q, searched = self._search_stand_off(loc, seed)
@@ -776,7 +899,7 @@ class ToolpathPlanner:
         if (loc.is_weld and self.opening_search and self.cell.gun_joint_name
                 and self.man.gun_opening_max > 0.0):
             loc.pose_world = np.array(full_shift, dtype=float)
-            with self._clearance_for(loc):
+            with self._span_clearance(loc, loc, anchors, quiet=True):
                 q, opening, note = self._search_opening(loc, seed)
                 if q is not None:
                     self._report_clearance(loc, q, opening, placed=True)
@@ -831,8 +954,7 @@ class ToolpathPlanner:
             return P
 
         def measure(d: float):
-            q = self.cell.solve_pose(pose_at(d), [seed, self.start_q],
-                                     avoid_stop_band=True)
+            q = self._solve(loc, pose_at(d), seed)
             return q, (-np.inf if q is None else self.cell.clearance_mm(q))
 
         # The full shift has just failed, so it bounds the sweep without being solved again.
@@ -880,8 +1002,7 @@ class ToolpathPlanner:
 
         def measure(o: float):
             with self.cell.gun_opening(o):
-                q = self.cell.solve_pose(loc.pose_world, [seed, self.start_q],
-                                         avoid_stop_band=True)
+                q = self._solve(loc, loc.pose_world, seed)
                 return q, (-np.inf if q is None else self.cell.clearance_mm(q))
 
         found = _scan_for_clear(0.0, widest, scan=self.opening_scan_mm,
@@ -982,6 +1103,36 @@ class ToolpathPlanner:
         locators = man.locators
         if len(locators) < 2:
             return []
+        if self.refine_only:
+            self.log("  refine only (planning.refine_only in the manifest): no path search; "
+                     "each segment is the one move between its locators as given, and only "
+                     "the routes through flexible vias are refined")
+        for name, why in self._flexible_ignored:
+            self.log(f"  '{name}' is marked flexible, but is held fixed: {why}")
+        for loc in locators:
+            held = self.taught.get(loc.name)
+            if isinstance(held, Taught):
+                self.log(f"  '{loc.name}' is held to its taught configuration: the "
+                         f"{held.describe()} of the joint values the study solves it to")
+                # Those values are meant to stand the robot on the locator.  Where they do
+                # not, the study and this cell disagree about the robot or the location,
+                # and a refusal to place it will be that rather than the geometry.
+                at = self.cell.pose_mm(held.q)
+                mm = float(np.linalg.norm(at[:3, 3] - loc.export_pose[:3, 3]))
+                deg = float(np.rad2deg(rotation_angle(at, loc.export_pose)))
+                if mm > TAUGHT_MISMATCH_MM or deg > TAUGHT_MISMATCH_DEG:
+                    self.log(f"    ! its joint values put the tool {mm:.1f} mm and "
+                             f"{deg:.1f} deg from the location, so they do not describe "
+                             f"it: placing it in their configuration may find nothing")
+            elif held is not None:
+                self.log(f"  ! '{loc.name}' has a taught configuration it cannot be held "
+                         f"to, so it will not be placed: {held}")
+        if self.flexible:
+            names = [loc.name for loc in locators if loc.name in self.flexible]
+            self.log(f"  {len(names)} flexible via{'' if len(names) == 1 else 's'}, "
+                     f"placed and searched to under the margin of the fixed locators either "
+                     f"side, then free to move in the refinement: "
+                     + ", ".join(names))
 
         anchors = self._place_locators()
         for attempt in range(self.recut_attempts):
@@ -1014,9 +1165,16 @@ class ToolpathPlanner:
                     raise PlanningError(f"no reachable joint solution for '{a.name}'")
                 if b.name not in anchors:
                     raise PlanningError(f"no reachable joint solution for '{b.name}'")
-                with self._clearance_for(a, b, anchors=anchors):
-                    pending[len(segments)] = self._plan_pair(
-                        a, b, anchors, deadline, final=index == len(pairs) - 1)
+                with self._span_clearance(a, b, anchors):
+                    if self.refine_only:
+                        before = pending.get(len(segments) - 1)
+                        lead = (before.legs[-1][1] if before is not None and before.legs
+                                and a.name in self.flexible else None)
+                        pending[len(segments)] = self._given_pair(
+                            a, b, anchors, final=index == len(pairs) - 1, lead=lead)
+                    else:
+                        pending[len(segments)] = self._plan_pair(
+                            a, b, anchors, deadline, final=index == len(pairs) - 1)
                 spent = deadline.spent
                 if self.treeview_all:
                     # Now, while the trees are still held: ``finally`` lets them go, and
@@ -1067,12 +1225,47 @@ class ToolpathPlanner:
         split made, the whole of it checked -- so it is shippable, and the passes that
         failed on it only ever had its speed to offer.  Failing the segment over them would
         throw away a working route to no end.
+
+        **A job is a group of segments, not always one.**  The search runs from each
+        locator to the next, but the refinement runs from one fixed locator to the next:
+        segments meeting at a flexible via are one job, and their legs either side of it
+        are refined as one route with the via kept in it -- see ``_refine_chain``, and
+        ``_chains`` for when a join is left fixed after all.  With no flexible vias every
+        group is one segment and this is what it always was, seeds included.  A group stops
+        at a segment whose search failed, since a via beside one has a route to meet that
+        does not exist yet.  A refinement that fails leaves the whole group with the routes
+        it had, which all start and end on the vias as placed.
+
+        A group is refined and checked to **one margin, that of a transit between its two
+        fixed ends** -- ``_clearance_for`` of those alone.  The vias between them are hints
+        about where to go rather than ends, so the stretch is the one transit it would be
+        without them; and a group whose ends are welds would otherwise be refined to the
+        weld's margin on one side of a via and an ordinary transit's on the other, at a
+        point the via is free to cross.
         """
-        jobs = [(index, p, number)
-                for index, p in pending.items() if p.legs
+        plans = []
+        for group in self._refine_groups(segments, pending):
+            ps = [pending[index] for index in group]
+            chains, held = self._chains(ps)
+            for name, why in held:
+                self.log(f"  flexible via '{name}' is held where it was placed: {why}")
+            plans.append((group, ps, chains))
+        # Refine only: a route is refined only where it runs through a flexible via, which
+        # is a chain of more than one leg.  Everything else is the move the manifest gave,
+        # and is assembled as it stands.
+        refined = [g for g, (_group, _ps, chains) in enumerate(plans)
+                   if not self.refine_only or any(len(c) > 1 for c in chains)]
+        jobs = [(g, number) for g in refined
                 for number in range(max(1, self.refine_attempts))]
+        if self.refine_only:
+            self.log(f"  refine only: refining the routes through a flexible via that can "
+                     f"move, {len(refined)} of {len(plans)} between fixed locators; the "
+                     f"rest stand as given, and there is no shortcut, which could only "
+                     f"reshape a move between two locators")
         if not jobs:
+            self._assemble_groups(segments, plans, jobs, [], anchors)
             return
+        refining = sum(len(plans[g][0]) for g in refined)
         # This ran on one thread whenever the stage trace was on, which --write-log turns
         # on by default, so the refinement was in practice never parallel.  The trace is
         # one file with no locking and a stage is one write per waypoint, so two
@@ -1081,11 +1274,12 @@ class ToolpathPlanner:
         # replays the buffers in submission order, as it already did for the log, so the
         # file a parallel run writes is the file a sequential one would have written.
         threads = parallel.threads(len(jobs))
-        self.log(f"refining {len(pending)} segment"
-                 f"{'' if len(pending) == 1 else 's'}: {len(jobs)} job"
+        joined = (f" as {len(refined)} route{'' if len(refined) == 1 else 's'} between "
+                  f"fixed locators" if len(refined) != refining else "")
+        self.log(f"refining {refining} segment"
+                 f"{'' if refining == 1 else 's'}{joined}: {len(jobs)} job"
                  f"{'' if len(jobs) == 1 else 's'} of up to "
-                 f"{self.shortcut_seconds:g}s shortcutting and "
-                 f"{self.polish_seconds:g}s polishing"
+                 f"{self.relocate.limits_note(self._shortcut_seconds(), self.polish_seconds)}"
                  + (f", {threads} at once" if threads > 1 else ""))
         # **Every job gets its own cell, and it is cloned here, under that segment's own
         # margins.**  A segment is planned inside ``_clearance_for``, which sets the
@@ -1097,79 +1291,204 @@ class ToolpathPlanner:
         # carry the margins in force when the clone was taken, and are never consulted
         # against the environment again.  So the clone is taken inside the context, one
         # per job, on this thread, and each refinement then runs to the margin its own
-        # segment was planned to.
+        # segment was planned to -- or, for a group, the one margin the group is refined
+        # and checked to (see above).
         #
         # Taken even at one thread, so there is one path through here rather than two.
         views = []
-        for _index, p, _number in jobs:
-            with self._clearance_for(p.a, p.b, anchors=anchors):
+        for g, _number in jobs:
+            with self._group_clearance(plans[g][1], anchors):
                 views.append(self.cell.worker())
 
-        def attempt(index: int, p: "_Pending", number: int, view: Cell):
-            seg = segments[index]
+        def attempt(g: int, number: int, view: Cell):
+            _group, ps, chains = plans[g]
 
             def job(log):
                 try:
-                    return self._refine_legs(view, p, number, log)
+                    return self._refine_group(view, ps, chains, number, log)
                 except PlanningError as exc:
-                    log(f"    ! {seg.source} -> {seg.target} attempt {number + 1} could "
-                        f"not be refined, so the route it had stands: {exc}")
+                    log(f"    ! {ps[0].a.name} -> {ps[-1].b.name} attempt {number + 1} "
+                        f"could not be refined, so the route it had stands: {exc}")
                     return None
 
             return job
 
         done = parallel.run(
-            [attempt(index, p, number, view)
-             for (index, p, number), view in zip(jobs, views)], threads, self.log)
+            [attempt(g, number, view) for (g, number), view in zip(jobs, views)],
+            threads, self.log)
         self.cell.absorb(*views)
+        self._assemble_groups(segments, plans, jobs, done, anchors)
 
-        # The quickest attempt per segment, then assembled in segment order on this thread.
+    def _assemble_groups(self, segments: list[Segment], plans: list, jobs: list,
+                         done: list, anchors) -> None:
+        """Keep the quickest attempt per group and assemble every segment, in order.
+
+        A group with no attempt in ``jobs`` -- one refine-only leaves alone, or one whose
+        attempts all failed -- is assembled from the legs it was given.
+        """
         best: dict = {}
-        for (index, _p, _number), got in zip(jobs, done):
-            if got is not None and (index not in best or got[0] < best[index][0]):
-                best[index] = got
-        for index, p in pending.items():
-            if not p.legs:
-                continue
-            seg = segments[index]
-            if index in best and self.refine_attempts > 1:
-                costs = ", ".join(f"{got[0]:.2f}" for (i, _p, _n), got in zip(jobs, done)
-                                  if got is not None and i == index)
-                self.log(f"  {seg.source} -> {seg.target}: {costs} s over "
+        for (g, _number), got in zip(jobs, done):
+            if got is not None and (g not in best or got[0] < best[g][0]):
+                best[g] = got
+        for g, (group, ps, _chains) in enumerate(plans):
+            if g in best and self.refine_attempts > 1:
+                costs = ", ".join(f"{got[0]:.2f}" for (i, _n), got in zip(jobs, done)
+                                  if got is not None and i == g)
+                self.log(f"  {ps[0].a.name} -> {ps[-1].b.name}: {costs} s over "
                          f"{self.refine_attempts} attempts, keeping the quickest")
-            legs = best[index][1] if index in best else p.legs
-            try:
-                with self._clearance_for(p.a, p.b, anchors=anchors):
-                    seg.phases, seg.raw_phases = self._assemble(p, legs)
-            except PlanningError as exc:
-                seg.error = str(exc)
-                self.log(f"  ! {seg.source} -> {seg.target}: {exc}")
+            for s, (index, p) in enumerate(zip(group, ps)):
+                seg = segments[index]
+                legs = best[g][1][s] if g in best else p.legs
+                try:
+                    with self._group_clearance(ps, anchors):
+                        seg.phases, seg.raw_phases = self._assemble(p, legs)
+                except PlanningError as exc:
+                    seg.error = str(exc)
+                    self.log(f"  ! {seg.source} -> {seg.target}: {exc}")
+                if s > 0 and g in best:
+                    self._report_move(p.a, p.qa, legs)
 
-    def _refine_legs(self, cell: Cell, p: "_Pending", number: int, log):
-        """One attempt at one segment: every leg refined, and what the result costs.
+    def _group_clearance(self, ps: list["_Pending"], anchors):
+        """The clearance context a group is refined and assembled in: its fixed ends'.
 
-        Each leg is refined at the gun opening it is flown at, which the refinement may
-        itself change -- ``_stand_off`` trades the opening for air around the tool -- so
-        the opening comes back with the leg and travels on to ``_assemble``.
+        Through :meth:`_span_clearance`, because a group that a failed segment cut short
+        can begin or end on a flexible via, and is still refined to the margin its
+        segments were searched to.
+        """
+        return self._span_clearance(ps[0].a, ps[-1].b, anchors)
 
-        The cost is the stop-to-stop time of the whole segment under the penalty, which is
+    def _refine_groups(self, segments: list[Segment], pending: dict) -> list[list[int]]:
+        """Indices of the segments refined together, in order.
+
+        A group runs from one fixed locator to the next: a segment joins the one before it
+        where the locator between them is flexible.  A segment with nothing to refine --
+        its search failed, so there is no route -- ends the group it would have joined, and
+        the vias either side of it stay where they were placed.
+        """
+        groups: list[list[int]] = []
+        for index, seg in enumerate(segments):
+            p = pending.get(index)
+            if p is None or not p.legs:
+                continue
+            if (groups and groups[-1][-1] == index - 1
+                    and p.a.name in self.flexible):
+                groups[-1].append(index)
+            else:
+                groups.append([index])
+        return groups
+
+    def _chains(self, ps: list["_Pending"]) -> tuple[list[list[tuple[int, int]]],
+                                                     list[tuple[str, str]]]:
+        """A group's legs, as the routes they are refined in: lists of ``(segment, leg)``.
+
+        Legs follow one another through the group, a segment's last leg ending on the via
+        its next begins on.  At a flexible via the two are one route, refined together
+        with the via kept in it -- provided both are flown at the same gun opening.  Where
+        the gun changes the robot stands still at the via while it does, so the via is an
+        end of two legs at two openings, and moving it would mean re-checking each leg at
+        its own: it is left fixed, and named, rather than moved under one opening's
+        checks.  The same goes for legs that do not meet exactly there, which should not
+        happen.
+
+        Within a segment, legs are never joined: they are a detour's gun states, which
+        change at the fallback pose between them.
+        """
+        chains: list[list[tuple[int, int]]] = []
+        held: list[tuple[str, str]] = []
+        for s, p in enumerate(ps):
+            for leg in range(len(p.legs)):
+                if s > 0 and leg == 0 and chains:
+                    prev = chains[-1][-1]
+                    runs_a, open_a = ps[prev[0]].legs[prev[1]]
+                    runs_b, open_b = p.legs[0]
+                    end, start = _flatten(runs_a), _flatten(runs_b)
+                    meet = bool(end and start
+                                and np.allclose(end[-1], start[0], atol=1e-9))
+                    if meet and _same_opening(open_a, open_b):
+                        chains[-1].append((s, 0))
+                        continue
+                    held.append((p.a.name, "the routes either side do not meet there"
+                                 if not meet else
+                                 f"the gun changes there, from {_mm(open_a)} to "
+                                 f"{_mm(open_b)}"))
+                chains.append([(s, leg)])
+        return chains, held
+
+    def _hold(self, cell: Cell, loc: Locator):
+        """The test a flexible via's state must pass to stay in its taught configuration,
+        read through ``cell`` -- the refinement's own worker -- or None where it has none."""
+        held = self.taught.get(loc.name)
+        if not isinstance(held, Taught):
+            return None
+        arm = self.arm
+        return lambda q: held.holds(arm, cell, q)
+
+    def _shortcut_seconds(self) -> float:
+        """The shortcut's budget, which refine-only spends nothing of.
+
+        Every waypoint inside a refine-only route is a flexible via, and a shortcut never
+        cuts past one, so all it could do is reshape a move between two locators -- a
+        change to the path as given, which is not what the mode is for.  0 skips the pass
+        outright rather than running it short.
+        """
+        return 0.0 if self.refine_only else self.shortcut_seconds
+
+    def _refine_group(self, cell: Cell, ps: list["_Pending"], chains, number: int, log):
+        """One attempt at one group: every route refined, and what the result costs.
+
+        Returns the cost and, per segment, its legs as ``_assemble`` takes them.  Each
+        route is refined at the gun opening it is flown at, which the refinement may itself
+        change -- ``_stand_off`` trades the opening for air around the tool -- so the
+        opening comes back with every leg of the route and travels on to ``_assemble``.
+
+        The cost is the stop-to-stop time of the whole group under the penalty, which is
         what the passes themselves work against, so ranking two attempts by it ranks them
         on the thing they were trying to improve.
+
+        Seeded per route as a segment's legs always were, so a group of one segment draws
+        exactly what it drew before groups existed.
         """
-        out = []
-        for leg, (runs, opening) in enumerate(p.legs):
+        out: list[list] = [[None] * len(p.legs) for p in ps]
+        for c, chain in enumerate(chains):
+            s0, l0 = chain[0]
+            opening = ps[s0].legs[l0][1]
+            if self.refine_only and len(chain) == 1:
+                # A move between two locators neither of which can move here -- fixed, or
+                # a flexible via held where the gun changes -- so it stands as given.
+                out[s0][l0] = ps[s0].legs[l0]
+                continue
             with cell.gun_opening(opening):
-                got, chosen = _refine_runs(
-                    cell, runs, zone=self.zone,
-                    shortcut_seconds=self.shortcut_seconds,
+                got, chosen = _refine_chain(
+                    cell, [ps[s].legs[leg][0] for s, leg in chain], zone=self.zone,
+                    shortcut_seconds=self._shortcut_seconds(),
                     polish_seconds=self.polish_seconds,
                     check_step=self.check_step, relocate=self.relocate,
                     opening=opening, stand_off=self.stand_off, gun=self.gun,
-                    seed=number * _ATTEMPT_SEED_STRIDE + leg, log=log)
-            out.append((got, chosen))
+                    seed=number * _ATTEMPT_SEED_STRIDE + c,
+                    names=[ps[s].a.name for s, _leg in chain[1:]],
+                    holds=[self._hold(cell, ps[s].a) for s, _leg in chain[1:]], log=log)
+            for (s, leg), runs in zip(chain, got):
+                out[s][leg] = (runs, chosen)
         model = MotionModel(cell, max_step=self.check_step, zone=self.zone)
-        cost = sum(_stop_cost(model, _flatten(runs)) for runs, _o in out)
+        cost = sum(_stop_cost(model, _flatten(runs)) for legs in out for runs, _o in legs)
         return cost, out
+
+    def _report_move(self, loc: Locator, placed: np.ndarray, legs: list) -> None:
+        """Say how far the refinement moved a flexible via, and remember it.
+
+        Read off the segment leaving it, whose first state is where the via now stands.
+        """
+        if not legs or not legs[0][0]:
+            return
+        now = _flatten(legs[0][0])[0]
+        was_pose, now_pose = self.cell.pose_mm(placed), self.cell.pose_mm(now)
+        mm = float(np.linalg.norm(now_pose[:3, 3] - was_pose[:3, 3]))
+        deg = float(np.rad2deg(rotation_angle(was_pose, now_pose)))
+        if mm < 0.01 and deg < 0.01:
+            return
+        self.flexible_moves[loc.name] = (mm, deg)
+        self.log(f"  flexible via '{loc.name}' moved {mm:.1f} mm and {deg:.1f} deg from "
+                 f"where it was placed")
 
     def _place_locators(self) -> dict[str, np.ndarray]:
         """Solve every locator in manifest order, seeding each from the last that placed.
@@ -1191,22 +1510,53 @@ class ToolpathPlanner:
                 seed = anchors[loc.name]
             except PlanningError as exc:
                 self.log(f"  ! {exc}")
+        self._settle_flexible(anchors)
         return anchors
 
-    def _required_clearance(self, pair: tuple[str, str], locator: str) -> float:
-        """What the raw geometry has to leave between these two links, at this locator.
+    def _settle_flexible(self, anchors: dict[str, np.ndarray]) -> None:
+        """Hold each placed flexible via to the margin its group has now earned.
 
-        The same two figures the build holds a pair to: the obstacle clearance against the
-        panels and tooling, the self-collision margin between the robot's own links -- and
-        the weld clearance in place of the first where the locator is a weld, a gun that
-        cannot approach the panel it is welding being no use.
+        The placement pass reaches a flexible via before the fixed locator after it, so a
+        group with a weld at either end cannot yet earn its margin from the weld poses
+        and the via is placed against the weld rule's declared figure -- the same figure a
+        weld is itself placed against, and never stricter than the earned one.  With every
+        locator placed, the margin its segments will be searched to is known, and a via
+        that does not meet it is placed again against it, seeded from where it stood.  One
+        that cannot be is dropped, and fails the segments either side as any locator that
+        does not place would.
+        """
+        for loc in self.man.locators:
+            if loc.name not in self.flexible or loc.name not in anchors:
+                continue
+            q = anchors[loc.name]
+            with self._span_clearance(loc, loc, anchors, quiet=True), \
+                    self.cell.gun_opening(self.openings[loc.name]):
+                if not self.cell.in_collision(q):
+                    continue
+                margin = self.cell.obstacle_clearance / self.man.scale
+            self.log(f"    flexible via '{loc.name}' is clear of the weld rule's declared "
+                     f"margin but not the {margin:+.1f} mm its route earns from its weld "
+                     f"poses; placing it again against that")
+            try:
+                anchors[loc.name], self.openings[loc.name] = self._solve_locator(
+                    loc, q, anchors)
+            except PlanningError as exc:
+                del anchors[loc.name]
+                self.log(f"  ! {exc}")
+
+    def _required_clearance(self, block: _Blocked) -> float:
+        """What the raw geometry has to leave between a blocked pair, at its locator.
+
+        The same two figures the build holds a pair to: the self-collision margin between
+        the robot's own links, and against the panels and tooling the obstacle clearance
+        the locator was placed against -- the weld clearance at a weld, a gun that cannot
+        approach the panel it is welding being no use, and a flexible via's group's.  That
+        last is read off the block rather than worked out again here, so this can never
+        hold a pair to a figure the placement was not.
         """
         statics = {s.name for s in self.man.static_objects}
-        if any(name in statics for name in pair):
-            loc = next((l for l in self.man.locators if l.name == locator), None)
-            if self.weld_clearance is not None and loc is not None and loc.is_weld:
-                return self.weld_clearance
-            return self.cell.obstacle_clearance
+        if any(name in statics for name in block.pair):
+            return block.clearance
         return self.cell.margin
 
     def _aim_recut(self, link: str, index: int, targets: dict) -> None:
@@ -1305,7 +1655,7 @@ class ToolpathPlanner:
                 self.log(f"      the raw meshes could not be measured here, so nothing "
                          f"says the hulls are wrong; the pair stands")
                 continue
-            needed = self._required_clearance(b.pair, name)
+            needed = self._required_clearance(b)
             if true_d < needed:
                 self.log(f"      the raw geometry really is {true_d / scale:+.1f} mm "
                          f"apart, short of the {needed / scale:+.1f} mm required, so this "
@@ -1449,9 +1799,7 @@ class ToolpathPlanner:
         raw_legs: list | None = [] if self.keep_unrefined else None
         legs = plan_freespace(
             self.cell, transit_start, transit_end,
-            ompl=self.ompl, cartesian=self.cartesian, joint=self.joint,
-            segment_length=self.segment_length,
-            continuous_check=self.continuous_check,
+            sampling=self.sampling, cartesian=self.cartesian, joint=self.joint,
             check_step=self.check_step,
             fallback_find=self._fallback_for(a, b, transit_start, transit_end),
             fallback_runs=self.fallback_runs, relocate=self.relocate,
@@ -1476,6 +1824,59 @@ class ToolpathPlanner:
         return _Pending(a=a, b=b, final=final, qa=qa, qb=qb, legs=legs,
                         raw_legs=raw_legs, phases=phases, raw_phases=raw_phases,
                         weld_phase=weld_phase)
+
+    def _given_pair(self, a: Locator, b: Locator, anchors, final: bool = False,
+                    lead: float | None = None) -> "_Pending":
+        """One segment as the manifest gives it, for ``planning.refine_only``: no search.
+
+        The route is the single move from one locator to the next, split by motion type
+        exactly as a searched route is, so a path this program wrote and the study read
+        back is flown as it was written.  The move has to be clear, and it is checked as a
+        finished route is (``_verify_runs``) at each gun opening in turn:
+
+        * ``lead``, the opening the leg arriving at ``a`` was flown at, where ``a`` is a
+          flexible via -- a route through a flexible via is only refined as one where the
+          gun holds through it, so continuing at the same opening is what lets it move;
+        * the opening ``a`` leaves at, then the one ``b`` is placed at, as a search
+          offers them.
+
+        A move clear at none of them fails the segment as a failed search would, and the
+        log says what blocked it at each opening.
+
+        Call inside the segment's clearance context, as ``_plan_pair`` is.
+        """
+        qa, qb = anchors[a.name], anchors[b.name]
+        leave_open, arrive_open = self._leave_opening(a), self._arrive_opening(b)
+        phases: list[Phase] = []
+        # The weld this segment leaves, as _plan_pair builds it; _assemble corrects its
+        # opening to the one the move is flown at.
+        if a.is_weld:
+            phases.append(Phase("weld", LIN, [qa], leave_open, True))
+        raw_phases: list[Phase] = list(phases) if self.keep_unrefined else []
+        weld_phase = phases[-1] if a.is_weld else None
+
+        tried: list[float] = []
+        for opening in (lead, *self._transit_openings(a, b, leave_open, arrive_open)):
+            if opening is None or any(_same_opening(opening, t) for t in tried):
+                continue
+            tried.append(float(opening))
+        faults = []
+        for opening in tried:
+            with self.cell.gun_opening(opening):
+                model = MotionModel(self.cell, max_step=self.check_step, zone=self.zone)
+                runs = _split_runs(model, [qa, qb])
+                try:
+                    _verify_runs(model, runs, "the move as given")
+                except PlanningError as exc:
+                    faults.append(f"at {opening:g} mm, {exc}")
+                    continue
+            if faults:
+                self.log(f"    flying it at {opening:g} mm: " + "; ".join(faults))
+            return _Pending(a=a, b=b, final=final, qa=qa, qb=qb, legs=[(runs, opening)],
+                            raw_legs=[[qa, qb]] if self.keep_unrefined else None,
+                            phases=phases, raw_phases=raw_phases, weld_phase=weld_phase)
+        raise PlanningError(f"refine only, so not searched: the move from '{a.name}' to "
+                            f"'{b.name}' is blocked " + "; ".join(faults))
 
     def _assemble(self, p: "_Pending", legs: list) -> tuple[list[Phase], list[Phase]]:
         """Turn one segment's refined legs into the phases that ship, and check them.

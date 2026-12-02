@@ -1,16 +1,15 @@
 """Cartesian-space tree search: a route whose every edge is a straight tool move.
 
-OMPL cannot do this.  Its only move profile is ``OMPLRealVectorMoveProfile``, whose state
-space is the joint vector, so every edge it produces is a joint-space straight line and no
-setting changes that.  The bindings expose no hook for a custom motion validator either,
-so a linear-profile tree has to be its own planner rather than a configuration of theirs.
+The joint tree cannot do this: its edges are joint-space straight lines, which is what
+lets it turn a wrist and what keeps it from following the tool's line.  A linear-profile
+tree has to be a search of its own.
 
 What is *not* different is the state space.  A tool pose does not determine an arm
 configuration -- one pose has several inverse kinematics branches, and an edge that is
 clear on one is blocked on another.  A tree whose nodes were poses would therefore keep
 finding routes that no single configuration can execute, and joining two of its edges
 could demand a wrist flip in the middle of a move the controller drives as a straight
-line.  So the nodes here are joint states, exactly as OMPL's are.  Only the **edge**
+line.  So the nodes here are joint states, exactly as the joint tree's are.  Only the **edge**
 changes: the joint chord becomes the Cartesian line, checked along the curve the tool
 actually follows.
 
@@ -50,7 +49,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from .cell import Cell
-from . import treetrace
+from . import candidates, treetrace
 from .planning import PlanningError, interpolate_pose, line_stations, rotation_angle
 
 __all__ = ["CartesianBudget", "plan_cartesian"]
@@ -86,9 +85,44 @@ class CartesianBudget:
     the far endpoint, so it returns straight tool moves over the whole transit including
     the part of it that runs nowhere near a panel, where a straight-line route was never
     what anyone wanted.  With this on, ``planning._recut_outside_band`` cuts the route
-    where it leaves the band and gives what is outside back to the sampling planner.
+    where it leaves the band and gives what is outside to the joint tree.
+
+    ``min_step_mm`` is the counterpart of ``jointtree.JointBudget.min_step_rad``.  An
+    extend keeps the stations that cleared, but when the very first one fails -- no
+    inverse kinematics, a branch flip, or a collision -- there is nothing to keep, and a
+    station is up to ``--check-step-mm`` of travel or one check step of turn, which can be
+    more than a pocket has room for.  So that first station is retried along the same line
+    at half its size, then a quarter, travel and turn together, until its travel is at most
+    this and its turn at most the same fraction of the check step; the first that passes
+    every test a station has to pass becomes the node, and the extend ends there.  Off at
+    0, and off whatever it says under ``--check-step-mm 0``, where there is no station size
+    for it to be a fraction of.
+
+    The default is three halvings of the default ``--check-step-mm``, 7/8 mm, and so 3/8
+    degree of turn.  As in the joint tree, any station whose binding measure is between
+    half its cap and the whole of it gets exactly three.
+
+    ``balance`` is the joint tree's ``JointBudget.balance``: each sample's tree drawn with
+    the smaller one's chance ramping up as the node counts part, never past 90%; 0 is
+    strict alternation.  This tree's samples already depend on the geometry once a branch
+    seed has been drawn, so it costs no replay that was not already lost.
+
+    ``candidates`` and ``candidate_spacing_mm`` are the joint tree's
+    ``JointBudget.candidates`` and ``candidate_spacing_rad``, the spacing measured in this
+    tree's own metric: tool travel plus turn at ``orient_weight_mm_per_rad``.
+
+    ``samples`` is how many samples one gun opening's searches may draw between them
+    before that opening is abandoned, counted over every seed it restarts from.  While it
+    is above zero ``seconds`` does not bound that search -- only the segment's own clock
+    does -- so an opening given up has had the same attempt on any machine and under any
+    load.  The search after an opening's first route is still timed by
+    ``process_seconds``: that is spent looking for a better route, not deciding whether
+    there is one.  The default, 70, is the current build's median rate (0.56 samples a
+    second over 34 searches that ended on the clock, 2026-11-30) times the 120 s it
+    replaces.  0 abandons the opening on ``seconds`` instead.
     """
     seconds: float = 20.0           # wall clock before one gun opening is abandoned
+    samples: int = 70               # samples before one gun opening is abandoned; 0 times it
     process_seconds: float = 20.0   # wall clock on better routes, once one is found
     gun_openings: int = 3           # least openings attempted, where that many exist
     max_iters: int = 4000           # sample budget, whichever runs out first
@@ -101,10 +135,14 @@ class CartesianBudget:
     orient_weight_mm_per_rad: float = 200.0     # a radian of turn as this much tool travel
     branch_seeds: int = 8           # scattered seeds tried when the continuing one fails
     branch_refusals: int = 16       # coincident meetings refused before the case is given up
-    recut: bool = True              # re-plan the stretches outside the band with OMPL
+    recut: bool = True              # re-plan the stretches outside the band, joint tree
     seed: int = 0
     box: tuple | None = None        # a wider box to sample in as well; see ``_sample``
     wide_box_mm: float = 300.0      # how far clear of the fixture that wider box stands
+    min_step_mm: float = 7.0 / 8    # retried first stations halve to this; 0 never retries
+    candidates: int = 3             # nodes one sample may grow from, the nearest first
+    candidate_spacing_mm: float = 40.0  # how far apart in the metric those nodes must be
+    balance: float = 1.0            # ramp of samples towards the smaller tree; 0 alternates
 
     @property
     def enabled(self) -> bool:
@@ -158,6 +196,10 @@ class _Tree:
         self.w = w_mm_per_rad / np.sqrt(2.0)     # see the note on the Frobenius form
         self._pos = np.empty((16, 3), dtype=float)
         self._rot = np.empty((16, 9), dtype=float)
+        # Per node: extends tried from it, and the sum of how far each got as a share of
+        # how far it set out to go -- the record :mod:`weldpath.candidates` ranks by.
+        self._tries = np.zeros(16, dtype=float)
+        self._gain = np.zeros(16, dtype=float)
         self._n = 0
         self._push(root_pose)
 
@@ -165,6 +207,8 @@ class _Tree:
         if self._n == len(self._pos):
             self._pos = np.vstack([self._pos, np.empty_like(self._pos)])
             self._rot = np.vstack([self._rot, np.empty_like(self._rot)])
+            self._tries = np.concatenate([self._tries, np.zeros_like(self._tries)])
+            self._gain = np.concatenate([self._gain, np.zeros_like(self._gain)])
         self._pos[self._n] = pose[:3, 3]
         self._rot[self._n] = pose[:3, :3].reshape(9)
         self._n += 1
@@ -176,10 +220,32 @@ class _Tree:
         self._push(pose)
         return len(self.nodes) - 1
 
-    def nearest(self, pose: np.ndarray) -> int:
+    def distances(self, pose: np.ndarray) -> np.ndarray:
+        """Every node's distance to ``pose`` in the search's metric, in node order."""
         dp = np.linalg.norm(self._pos[:self._n] - pose[:3, 3], axis=1)
         dr = np.linalg.norm(self._rot[:self._n] - pose[:3, :3].reshape(9), axis=1)
-        return int(np.argmin(dp + self.w * dr))
+        return dp + self.w * dr
+
+    def nearest(self, pose: np.ndarray) -> int:
+        return int(np.argmin(self.distances(pose)))
+
+    def record(self, index: int, progress: float | None) -> None:
+        """Note one extend from ``index`` that got ``progress`` of its way, 0 to 1."""
+        if progress is not None:
+            self._tries[index] += 1.0
+            self._gain[index] += min(max(float(progress), 0.0), 1.0)
+
+    def records(self) -> tuple[np.ndarray, np.ndarray]:
+        """Extends tried from each node and their summed progress, for the failure view."""
+        return self._tries[:self._n].copy(), self._gain[:self._n].copy()
+
+    def candidate(self, pose: np.ndarray, tried: list[int],
+                  spacing: float) -> int | None:
+        """The next node to grow from towards ``pose``, after ``tried`` -- see ``candidates``."""
+        return candidates.next_candidate(
+            self.distances(pose), tried,
+            [self.distances(self.nodes[t].pose) for t in tried],
+            self._tries[:self._n], self._gain[:self._n], spacing)
 
     def route_from_root(self, index: int) -> list[np.ndarray]:
         """Every state from this tree's root down to ``index``, in that order."""
@@ -199,7 +265,7 @@ class _Tree:
 # ---------------------------------------------------------------------------
 def _steer(cell: Cell, step_mm: float, max_step: float, budget: CartesianBudget,
            q_from: np.ndarray, pose_from: np.ndarray, pose_to: np.ndarray, *,
-           reach_mm: float, rng: np.random.Generator
+           reach_mm: float, rng: np.random.Generator, report: dict | None = None
            ) -> tuple[list[np.ndarray], np.ndarray] | None:
     """Drive the tool along the straight line towards ``pose_to``, as far as it will go.
 
@@ -214,7 +280,14 @@ def _steer(cell: Cell, step_mm: float, max_step: float, budget: CartesianBudget,
     matters at this level.  The continuing configuration is tried first and alone; only if
     it fails are scattered seeds brought in, and any answer landing further than
     ``jump_rad`` from the previous station on any joint is refused however it was found.
+
+    ``report``, where given, is filled as :func:`weldpath.jointtree._steer` fills it:
+    ``short``, whether the only station is a shortened one, and ``progress``, the share
+    of the line this extend set out to take that it got -- 0 when it kept nothing, and
+    ``None`` when there was nowhere to go.
     """
+    if report is not None:
+        report.update(short=False, progress=0.0)
     pa = np.asarray(pose_from, dtype=float)
     pb = np.asarray(pose_to, dtype=float)
     dist = float(np.linalg.norm(pb[:3, 3] - pa[:3, 3]))
@@ -227,30 +300,65 @@ def _steer(cell: Cell, step_mm: float, max_step: float, budget: CartesianBudget,
     if turn > 1e-9:
         t = min(t, np.radians(budget.extend_deg) / turn)
     if t <= 1e-9:
+        if report is not None:
+            report["progress"] = None
         return None
 
     n = line_stations(pa, interpolate_pose(pa, pb, t), step_mm, max_step)
 
-    chain = [np.asarray(q_from, dtype=float)]
-    current = chain[0]
-    reached = pa
-    for k in range(1, n + 1):
-        pose = interpolate_pose(pa, pb, t * k / n)
+    def station(pose, current):
+        """The state for ``pose`` reached from ``current`` by one straight move, or None."""
         q = cell.solve_pose(pose, [current], branch_seeds=0)
         if q is None and budget.branch_seeds:
             q = cell.solve_pose(pose, [current], branch_seeds=budget.branch_seeds, rng=rng)
         if q is None:
-            break                           # no collision-free inverse kinematics here
+            return None                     # no collision-free inverse kinematics here
         if float(np.max(np.abs(q - current))) > budget.jump_rad:
-            break                           # a branch flip; not executable inside one move
+            return None                     # a branch flip; not executable inside one move
         if cell.segment_collides(current, q, max_step=max_step):
-            break                           # clear at both stations, blocked between them
+            return None                     # clear at both stations, blocked between them
+        return q
+
+    chain = [np.asarray(q_from, dtype=float)]
+    current = chain[0]
+    reached = pa
+    s = 0.0                                 # how far along pa -> pb the last kept station is
+    for k in range(1, n + 1):
+        pose = interpolate_pose(pa, pb, t * k / n)
+        q = station(pose, current)
+        if q is None:
+            break
         chain.append(q)
         current = q
         reached = pose
+        s = t * k / n
+
+    # Nothing cleared, so the first station was too long a move for where the tree stands:
+    # try shorter ones along the same line -- ``budget.min_step_mm``.  Its turn is held to
+    # the same fraction of the check step as its travel is of ``step_mm``.
+    if len(chain) < 2 and budget.min_step_mm > 0.0 and np.isfinite(step_mm):
+        turn_floor = budget.min_step_mm * max_step / step_mm
+        frac = t / n
+        travel, angle = dist * frac, turn * frac
+        for _ in range(32):
+            if travel <= budget.min_step_mm + 1e-9 and not (turn_floor > 0.0
+                                                            and angle > turn_floor + 1e-12):
+                break
+            frac, travel, angle = frac / 2.0, travel / 2.0, angle / 2.0
+            pose = interpolate_pose(pa, pb, frac)
+            q = station(pose, chain[0])
+            if q is not None:
+                chain.append(q)
+                reached = pose
+                s = frac
+                if report is not None:
+                    report["short"] = True
+                break
 
     if len(chain) < 2:
         return None
+    if report is not None:
+        report["progress"] = min(1.0, s / t)
     return chain, reached
 
 
@@ -303,8 +411,8 @@ def plan_cartesian(cell: Cell, qa: np.ndarray, qb: np.ndarray, *,
     """A route from ``qa`` to ``qb`` whose every move is a straight line of the tool.
 
     Bidirectional, because both ends are given and growing from one of them alone throws
-    away half of what is known.  The trees swap each iteration, so whichever is having the
-    easier time of it keeps being the one that explores.
+    away half of what is known.  The trees take turns -- alternately, or with
+    ``CartesianBudget.balance`` weighted towards the smaller.
 
     Stations along each edge are spaced by ``Cell.tcp_check_mm`` -- the same tool-space
     step the joint-space check subdivides on, read from the cell rather than passed in so
@@ -321,7 +429,8 @@ def plan_cartesian(cell: Cell, qa: np.ndarray, qb: np.ndarray, *,
     """
     budget = budget or CartesianBudget()
     rng = np.random.default_rng(budget.seed)
-    deadline = time.perf_counter() + budget.seconds
+    began = time.perf_counter()
+    deadline = began + budget.seconds
     step_mm = float(getattr(cell, "tcp_check_mm", 0.0)) or float("inf")
 
     pa, pb = cell.pose_mm(qa), cell.pose_mm(qb)
@@ -332,34 +441,85 @@ def plan_cartesian(cell: Cell, qa: np.ndarray, qb: np.ndarray, *,
     goal = _Tree(qb, pb, budget.orient_weight_mm_per_rad)
     a, b = start, goal
     forward = True                          # whether `a` is still the start tree
+    # Per tree, for the log line: nodes owed to a shortened first station, candidates
+    # tried after the nearest and how many of those grew, and connect targets switched.
+    tallies = {True: {}, False: {}}
+    tries = max(1, int(budget.candidates))
+
+    def note(key: str) -> None:
+        tallies[forward][key] = tallies[forward].get(key, 0) + 1
 
     iters = 0
     met = refused = 0       # arrivals at one pose, and those refused on the branch test
     worst = 0.0             # furthest apart two such arrivals were, on any one joint
     while iters < budget.max_iters and time.perf_counter() < deadline:
         iters += 1
+        if budget.balance > 0.0:
+            forward = rng.uniform() < candidates.start_share(
+                len(start.nodes), len(goal.nodes), budget.balance)
+            a, b = (start, goal) if forward else (goal, start)
+        note("turn")
         target = (b.nodes[0].pose if rng.uniform() < budget.goal_bias
                   else _sample(rng, pa, pb, budget))
 
-        i = a.nearest(target)
-        grown = _steer(cell, step_mm, max_step, budget, a.nodes[i].q, a.nodes[i].pose,
-                       target, reach_mm=budget.extend_mm, rng=rng)
-        if grown is None:
+        # The nearest node first, then -- while what was grown is less than one full
+        # station -- other nodes near the sample: see ``CartesianBudget.candidates``.
+        tried: list[int] = []
+        new = pose = None
+        for c in range(tries):
+            i = (a.nearest(target) if c == 0
+                 else a.candidate(target, tried, budget.candidate_spacing_mm))
+            if i is None:
+                break
+            tried.append(i)
+            got: dict = {}
+            grown = _steer(cell, step_mm, max_step, budget, a.nodes[i].q, a.nodes[i].pose,
+                           target, reach_mm=budget.extend_mm, rng=rng, report=got)
+            a.record(i, got["progress"])
+            if c > 0:
+                note("extra")
+            if grown is None:
+                continue
+            chain, pose = grown
+            new = a.add(chain[-1], pose, i, chain)
+            if got["short"]:
+                note("short")
+            if c > 0:
+                note("grew")
+            if not got["short"]:
+                break
+        if new is None:
             a, b, forward = b, a, not forward
             continue
-        chain, pose = grown
-        new = a.add(chain[-1], pose, i, chain)
+        pose = a.nodes[new].pose
 
         # Reach for the other tree from where we just landed, repeatedly -- this is the
         # "connect" half, and it is what makes the two trees meet in a handful of extends
         # rather than waiting for a sample to fall between them.
+        #
+        # A step that keeps nothing turns to another of the far tree's nodes, up to
+        # ``candidates`` targets in all, chosen as a sample's candidates are; one that
+        # kept only a shortened station carries on towards the same node.
         j = b.nearest(pose)
+        targets = [j]
         cursor, cursor_pose, cursor_index = a.nodes[new].q, pose, new
         while time.perf_counter() < deadline:
+            got = {}
             step = _steer(cell, step_mm, max_step, budget, cursor, cursor_pose,
-                          b.nodes[j].pose, reach_mm=budget.extend_mm, rng=rng)
+                          b.nodes[j].pose, reach_mm=budget.extend_mm, rng=rng,
+                          report=got)
+            a.record(cursor_index, got["progress"])
             if step is None:
-                break
+                if len(targets) >= tries:
+                    break
+                j = b.candidate(cursor_pose, targets, budget.candidate_spacing_mm)
+                if j is None:
+                    break
+                targets.append(j)
+                note("switch")
+                continue
+            if got["short"]:
+                note("short")
             link, cursor_pose = step
             cursor_index = a.add(link[-1], cursor_pose, cursor_index, link)
             cursor = link[-1]
@@ -385,7 +545,8 @@ def plan_cartesian(cell: Cell, qa: np.ndarray, qb: np.ndarray, *,
                             opening=cell.opening_mm())
             if log:
                 log(f"      cartesian tree: joined after {iters} samples, "
-                    f"{len(start.nodes) + len(goal.nodes)} nodes, {len(route)} states")
+                    f"{len(start.nodes) + len(goal.nodes)} nodes, {len(route)} states"
+                    f"{_note(budget, tallies)}")
             return _checked(cell, route, max_step, qa, qb)
 
         # Every meeting so far has been at one pose with the two halves in different
@@ -405,24 +566,57 @@ def plan_cartesian(cell: Cell, qa: np.ndarray, qb: np.ndarray, *,
         if refused >= budget.branch_refusals and refused == met:
             treetrace.offer(label, start, goal, "cartesian", seed=budget.seed,
                             opening=cell.opening_mm())
-            raise PlanningError(
+            raise _spent(PlanningError(
                 f"cartesian tree: the two halves met at one tool pose {met} times and "
                 f"arrived in a different configuration every time, up to {worst:.3f} rad "
                 f"apart on one joint against the {budget.jump_rad:g} rad a straight move "
                 f"may change; a tool-line edge cannot turn a wrist, so this pair has no "
                 f"route here at any budget ({iters} samples, "
-                f"{len(start.nodes)} and {len(goal.nodes)} nodes)")
+                f"{len(start.nodes)} and {len(goal.nodes)} nodes"
+                f"{_note(budget, tallies)})"), iters)
 
         a, b, forward = b, a, not forward
 
     treetrace.offer(label, start, goal, "cartesian", seed=budget.seed,
                     opening=cell.opening_mm())
-    raise PlanningError(
+    raise _spent(PlanningError(
         f"cartesian tree: no straight-line route after {iters} samples and "
-        f"{budget.seconds:g}s ({len(start.nodes)} and {len(goal.nodes)} nodes)"
+        f"{time.perf_counter() - began:.0f}s ({len(start.nodes)} and {len(goal.nodes)} nodes"
+        f"{_note(budget, tallies)})"
         + (f"; the two halves met at one pose {met} time"
            f"{'' if met == 1 else 's'} and were refused on the branch test every time"
-           if met and refused == met else ""))
+           if met and refused == met else "")), iters)
+
+
+def _spent(exc: PlanningError, samples: int) -> PlanningError:
+    """``exc`` carrying how many samples the search drew, for a caller counting them.
+
+    The per-opening loop in :func:`weldpath.planning._cartesian_solutions` abandons an
+    opening on samples drawn over all its seeds, and a failed search returns nothing else
+    to count them by.
+    """
+    exc.samples = int(samples)
+    return exc
+
+
+def _note(budget: CartesianBudget, tallies: dict) -> str:
+    """The log line's account of shortened stations and extra candidates, per tree.
+
+    Each figure is the start tree's and then the goal tree's.  Parts whose setting is off
+    are left out, so a run with both off reads as it did before either existed.
+    """
+    def pair(key: str) -> str:
+        return f"{tallies[True].get(key, 0)} and {tallies[False].get(key, 0)}"
+
+    out = ""
+    if budget.balance > 0.0:
+        out += f"; {pair('turn')} samples taken"
+    if budget.min_step_mm > 0.0:
+        out += f"; {pair('short')} from shortened first stations"
+    if budget.candidates > 1:
+        out += (f"; {pair('extra')} extra candidates, {pair('grew')} of which grew, "
+                f"{pair('switch')} connect targets switched")
+    return out
 
 
 def _join(a: _Tree, ia: int, b: _Tree, ib: int, forward: bool) -> list[np.ndarray]:

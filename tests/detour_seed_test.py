@@ -36,7 +36,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from weldpath import planning
 from weldpath.cartesian import CartesianBudget
 from weldpath.jointtree import JointBudget
-from weldpath.planning import (Deadline, GunOpenings, OmplBudget, PlanningError,
+from weldpath.planning import (Deadline, GunOpenings, PlanningError, SamplerBudget,
                                _LegSettings, _SEED_BLOCK)
 
 # Two in the main rotation and two beyond it, which is the shape a real segment has.
@@ -73,12 +73,11 @@ def plan(seen: list, order: list):
     leave the module altered for anything else in the process.
     """
     cfg = _LegSettings(
-        ompl=OmplBudget(), segment_length=50.0, check_step=np.deg2rad(3.0),
-        continuous_check=False, direct_clearance=0.0, zone=None,
+        sampling=SamplerBudget(), check_step=np.deg2rad(3.0),
+        direct_clearance=0.0, zone=None,
         cartesian=CartesianBudget(), joint=JointBudget(), relocate=None, gun=None,
         stand_off=None, finish_attempts=1, deadline=Deadline())
     check(cfg.cartesian.enabled, "the Cartesian tree is off, so leg 0 would not run")
-    check(cfg.joint is not None, "no joint budget, so leg 1 would go to OMPL")
 
     def fake_tree_leg(_cell, _qa, _qb, *, opening, cfg, seed_block=0, **_kw):
         seen.append((0, "cartesian", opening,

@@ -1,47 +1,21 @@
 """Motion planning: freespace transits, linear motion near the parts, and path reduction.
 
-Freespace transits go to the searches -- the sampling planner's slot, run by
-:mod:`weldpath.jointtree` under ``--joint-tree`` (the default) or by OMPL, and the
-Cartesian tree where the near-panel band is in force -- but only after a direct
-joint-space move has been ruled out: most transits in a fixtured cell are clear, and a
-single joint move is both faster to execute and cleaner on the controller than a sampled
-path.
-
-OMPL's default ``longest_valid_segment_length`` is 0.005 rad.  With convex collision
-geometry a discrete check costs a few milliseconds, so that setting spends about a second
-of collision checking per tree edge and the planner exhausts its time budget before it
-finds anything.  Coarsening it to a few hundredths of a radian is what makes the sampling
-planner usable here.  It is not inside the manifest's contact tolerance: at 0.025 rad one
-sub-step can carry the tool tens of millimetres (see ``--segment-length-rad``), and what
-the planner steps over is caught afterwards by this module's own finer check -- see
-``_route_fault``.
+Freespace transits go to the searches -- the joint-space tree of :mod:`weldpath.jointtree`
+in the sampling slot, and the Cartesian tree where the near-panel band is in force -- but
+only after a direct joint-space move has been ruled out: most transits in a fixtured cell
+are clear, and a single joint move is both faster to execute and cleaner on the controller
+than a sampled path.
 """
 from __future__ import annotations
 
-import ctypes
-import struct
 import time
 from dataclasses import dataclass, field, replace
 
 import numpy as np
 
-from tesseract_robotics import tesseract_command_language as cl
-from tesseract_robotics.tesseract_common import ProfileDictionary
-from tesseract_robotics.tesseract_motion_planners import PlannerRequest
-from tesseract_robotics.tesseract_motion_planners_ompl import (
-    OMPLMotionPlanner, OMPLRealVectorMoveProfile)
-
 from . import parallel
 from . import stagetrace
 from .cell import STOP_BAND_JOINT, Cell
-
-try:                                        # not in every build of the bindings
-    from tesseract_robotics.tesseract_collision import (
-        CollisionEvaluatorType_LVS_CONTINUOUS as _LVS_CONTINUOUS)
-except ImportError:                         # pragma: no cover - binding dependent
-    _LVS_CONTINUOUS = None
-
-OMPL_NAMESPACE = "OMPLMotionPlanner"
 
 
 class PlanningError(RuntimeError):
@@ -674,7 +648,8 @@ class MotionModel:
         return self.cell.penalty is not None and self.cell.penalty.enabled
 
 
-def simplify(model: MotionModel, path: list[np.ndarray], log=None) -> list[np.ndarray]:
+def simplify(model: MotionModel, path: list[np.ndarray], log=None,
+             keep: list[int] | None = None) -> list[np.ndarray]:
     """Reduce a path to the fewest waypoints that still traverse it without collision.
 
     From each kept waypoint, reach for the furthest later waypoint the robot can get to
@@ -727,9 +702,16 @@ def simplify(model: MotionModel, path: list[np.ndarray], log=None) -> list[np.nd
     where the adjacent reach is refused or unpriceable rather than merely dear, so removal
     downstream would fail as well.  The log line is what will say which of the two is
     happening; nothing here assumes it.
+
+    ``keep`` are points that may not be reached past, and it is rewritten in place to
+    where they stand in the route returned.  The walk treats each as the end of the path
+    it is reducing, which is what it would be if the route were cut there.
     """
+    keep = keep if keep is not None else []
     if len(path) < 3:
         return [p.copy() for p in path]
+    stops = sorted(k for k in set(keep) if 0 < k < len(path) - 1)
+    placed: dict[int, int] = {}
     factors: dict[int, float] = {}
 
     def factor(k: int) -> float:
@@ -750,10 +732,11 @@ def simplify(model: MotionModel, path: list[np.ndarray], log=None) -> list[np.nd
 
     out = [path[0]]
     i = 0
-    last = len(path) - 1
     paid = paid_for = 0
     premium = 0.0
     while i < len(path) - 1:
+        # The end of the stretch being reduced: the next kept point, or the path's own.
+        last = next((k for k in stops if k > i), len(path) - 1)
         j = last
         # Reaches that are legal and priceable and merely cost more than the polyline,
         # recorded as the walk makes them, nearest ``last`` first.  Only read when the
@@ -798,7 +781,9 @@ def simplify(model: MotionModel, path: list[np.ndarray], log=None) -> list[np.nd
             paid_for += j - i - 1
             premium += chord - plain
         out.append(path[j])
+        placed[j] = len(out) - 1
         i = j
+    keep[:] = [placed.get(k, k) for k in keep]
     if log and paid:
         log(f"      simplify: paid {premium:.2f} s to reach past {paid_for} waypoint"
             f"{'' if paid_for == 1 else 's'} the robot may not stop at, over {paid} "
@@ -824,11 +809,42 @@ class Relocation:
     nudge and a 150 mm shove are equally likely.  Above 1 it crowds towards ``min``, which
     is what a route already near its answer wants: most attempts then probe around the
     point instead of throwing it across the cell.  Below 1 it crowds towards ``max``.
+
+    ``shortcut_attempts`` and ``polish_attempts`` are how many attempts each refinement
+    pass makes before it stops -- cuts tried for ``shortcut``, relocations drawn for
+    ``polish`` -- in place of their seconds, so a route has had the same refinement on any
+    machine and under any load.  Carried here for the reason the rest is: this object
+    already reaches every refinement.  The seconds still decide whether a pass runs at
+    all, since 0 there is ``--no-shortcut`` or a leg whose refinement is deferred, not a
+    short budget.  The defaults are the median rate measured over the study logs on
+    2026-11-30 -- 1.33 cuts a second over 23 shortcut passes, 0.54 relocations a second
+    over 21 polish passes -- times the 60 s and 240 s they replace.  0 times that pass by
+    its seconds instead.
     """
     min_mm: float = 5.0
     max_mm: float = 150.0
     exponent: float = 1.0
     min_attempts: int = 20          # polish is the only pass that relocates
+    shortcut_attempts: int = 80     # cuts tried before shortcut stops; 0 times it instead
+    polish_attempts: int = 130      # relocations drawn before polish stops; 0 times it
+
+    def limits_note(self, shortcut_seconds: float, polish_seconds: float) -> str:
+        """``"80 attempts shortcutting then 130 attempts polishing"``, or the seconds.
+
+        A pass whose seconds are 0 does not run at all, whatever its attempts, and is named
+        after the one that does: ``"130 attempts polishing, without shortcutting"``.  Read
+        after "up to", as every caller puts it.
+        """
+        def one(attempts: int, seconds: float, doing: str) -> str:
+            return f"{attempts} attempts {doing}" if attempts > 0 else f"{seconds:g}s {doing}"
+
+        cut = one(self.shortcut_attempts, shortcut_seconds, "shortcutting")
+        pol = one(self.polish_attempts, polish_seconds, "polishing")
+        if shortcut_seconds <= 0 < polish_seconds:
+            return f"{pol}, without shortcutting"
+        if polish_seconds <= 0 < shortcut_seconds:
+            return f"{cut}, without polishing"
+        return f"{cut} then {pol}"
 
     def draw(self, scale: float) -> tuple[float, float, float]:
         """``(low, span, exponent)`` in scene units, ready for the sampling loop."""
@@ -840,6 +856,8 @@ class Relocation:
 def polish(model: "MotionModel", path: list[np.ndarray], *, time_budget: float = 5.0,
            rng: np.random.Generator | None = None,
            relocate: Relocation | None = None,
+           keep: list[int] | None = None,
+           holds: list | None = None,
            log=None) -> list[np.ndarray]:
     """Remove and relocate waypoints of the reduced path, judged on penalised time.
 
@@ -877,9 +895,18 @@ def polish(model: "MotionModel", path: list[np.ndarray], *, time_budget: float =
     refinement is deferred until every segment has been searched and which may yet be
     discarded.  Those return untouched, and the leg that is kept meets the floor when it is
     really refined, by ``_refine_runs``.
+
+    ``keep`` are waypoints that may be relocated but never removed -- flexible vias -- and
+    it is rewritten in place to where they stand in the route returned.  They are drawn
+    for relocation like any other interior waypoint, and this is the one pass that moves
+    them.  ``holds`` is a test per kept point, or ``None``: a relocation of one that fails
+    it is not offered, which keeps a via taught a configuration in it.
     """
+    keep = keep if keep is not None else []
     if len(path) < 3 or time_budget <= 0:
         return [np.asarray(p, dtype=float).copy() for p in path]
+    kept = list(keep)
+    holds = list(holds or [])
 
     cell = model.cell
     rng = rng or np.random.default_rng(1)
@@ -888,6 +915,8 @@ def polish(model: "MotionModel", path: list[np.ndarray], *, time_budget: float =
     relocate = relocate or Relocation()
     low, span, exponent = relocate.draw(cell.man.scale)
     floor = max(0, int(relocate.min_attempts))
+    # Attempts in place of the clock where set; the floor still holds if it is the larger.
+    limit = max(0, int(relocate.polish_attempts))
     flat = abs(exponent - 1.0) < 1e-9
     pts = [np.asarray(p, dtype=float).copy() for p in path]
     fac = [model.penalty_factor(p) for p in pts]
@@ -897,7 +926,7 @@ def polish(model: "MotionModel", path: list[np.ndarray], *, time_budget: float =
     before = sum(costs)
     started = time.time()
     deadline = started + time_budget
-    dropped = moved = tried = 0
+    dropped = moved = moved_kept = tried = 0
     progress: list[tuple[int, float, float]] = []
     # Waypoints already shown not worth removing, by the three states the question is
     # about.  A sweep follows every relocation that is kept and asks it of every interior
@@ -909,14 +938,21 @@ def polish(model: "MotionModel", path: list[np.ndarray], *, time_budget: float =
 
     def unfinished() -> bool:
         """Whether the pass may keep working: the floor outranks the clock."""
+        if limit > 0:
+            return tried < max(limit, floor)
         return tried < floor or time.time() < deadline
 
     def drop_sweep() -> None:
-        nonlocal dropped
+        nonlocal dropped, kept
         k = 1
         # Under the same rule as the sampling loop, so that a relocation accepted past
         # the deadline still gets the removal sweep the pass promises follows every one.
-        while k < len(pts) - 1 and unfinished():
+        # Counting attempts, every sweep runs to the end: it is bounded by the points, and
+        # the attempt that earned it has already been counted.
+        while k < len(pts) - 1 and (limit > 0 or unfinished()):
+            if k in kept:
+                k += 1
+                continue
             triple = (pts[k - 1].tobytes(), pts[k].tobytes(), pts[k + 1].tobytes())
             if triple in keeps:
                 k += 1
@@ -934,6 +970,7 @@ def polish(model: "MotionModel", path: list[np.ndarray], *, time_budget: float =
             del pts[k], fac[k]
             costs[k - 1:k + 1] = [direct]
             dropped += 1
+            kept = [m - 1 if m > k else m for m in kept]
             # Deliberately not advancing: the point that has just moved into k is now next
             # to a different neighbour and deserves its own test.
 
@@ -955,6 +992,10 @@ def polish(model: "MotionModel", path: list[np.ndarray], *, time_budget: float =
                             cell.lower, cell.upper)
         if not cell.within_limits(candidate) or cell.in_stop_band(candidate):
             continue
+        if k in kept:
+            i = kept.index(k)
+            if i < len(holds) and holds[i] is not None and not holds[i](candidate):
+                continue
         # Unpenalised time is a lower bound on penalised time, so this rejects most
         # candidates before paying for a collision check or a clearance query.  It has to
         # be ``bound_time`` rather than ``move_time`` to keep that promise: the latter
@@ -981,9 +1022,11 @@ def polish(model: "MotionModel", path: list[np.ndarray], *, time_budget: float =
         pts[k], fac[k] = candidate, f
         costs[k - 1], costs[k] = first, second
         moved += 1
+        moved_kept += k in kept
         drop_sweep()
         progress.append((tried, time.time() - started, sum(costs)))
 
+    keep[:] = kept
     stagetrace.note(_progress_note("polish", before, progress, tried,
                                    time.time() - started))
     if log:
@@ -991,17 +1034,19 @@ def polish(model: "MotionModel", path: list[np.ndarray], *, time_budget: float =
         gain = 100.0 * (1.0 - after / before) if before > 0 else 0.0
         over = time.time() - deadline
         held = (f", held past its {time_budget:g}s budget by {over:.1f}s to reach the "
-                f"{floor}-attempt floor" if over > 0.05 and floor else "")
+                f"{floor}-attempt floor" if over > 0.05 and floor and not limit else "")
         # ``dropped`` counts waypoints and ``moved`` counts moves, so one noun cannot
         # carry both: a point is deleted once and gone, while the index to relocate is
         # drawn afresh every attempt and the same point is improved again and again.
         # This read "relocated 20 waypoints" of a four-point route, which has two
         # interior points to draw from.  Phrased as kept-from-attempts to match
         # ``shortcut``, which counts the same way.
+        of_kept = (f" ({moved_kept} of a flexible via)" if kept else "")
         log(f"      polish: dropped {dropped} waypoints and kept {moved} "
-            f"relocations from {tried} attempts, penalised time "
+            f"relocations{of_kept} from {tried} attempts, penalised time "
             f"{before:.2f} -> {after:.2f} s "
-            f"({gain:.0f}% better), {len(pts)} points{_last_gain(progress)}{held}")
+            f"({gain:.0f}% better), {len(pts)} points{_last_gain(progress)}{held}"
+            + (f", {time.time() - started:.1f}s" if limit else ""))
     return pts
 
 
@@ -1012,7 +1057,8 @@ STOP_BAND_NUDGES_DEG = (0.5, 5.0, 15.0)
 
 
 def clear_stop_band(model: "MotionModel", path: list[np.ndarray],
-                    log=None) -> list[np.ndarray]:
+                    log=None, keep: list[int] | None = None,
+                    holds: list | None = None) -> list[np.ndarray]:
     """Take every interior waypoint out of the joint 5 stop band, or refuse the route.
 
     The band constrains where the robot may **stop**, not where it may travel, so the
@@ -1031,12 +1077,23 @@ def clear_stop_band(model: "MotionModel", path: list[np.ndarray],
 
     Neither working is a ``PlanningError``, which the caller treats like any other failed
     route: the next gun opening, the next fallback pose.
+
+    ``keep`` are flexible vias, rewritten in place to where they stand in the route
+    returned.  One in the band may be nudged but not removed, and where it cannot be
+    nudged it stays where it is rather than refusing the route: as a fixed locator it would
+    have been an end, which this pass leaves alone, and being flexible should not make a
+    route worse off than that.  ``holds`` is a test per kept point, or ``None``, and a
+    nudge of one that fails it is not offered -- a via taught a configuration stays in it,
+    and in the band if no nudge keeps it there.
     """
+    keep = keep if keep is not None else []
     cell = model.cell
     if cell.stop_band_rad <= 0.0 or len(path) < 3:
         return path
     pts = [np.asarray(p, dtype=float).copy() for p in path]
-    removed = nudged = 0
+    kept = list(keep)
+    holds = list(holds or [])
+    removed = nudged = held = 0
     k = 1
     while k < len(pts) - 1:
         q = pts[k]
@@ -1045,8 +1102,12 @@ def clear_stop_band(model: "MotionModel", path: list[np.ndarray],
             continue
         a, b = pts[k - 1], pts[k + 1]
         fa, fb = model.penalty_factor(a), model.penalty_factor(b)
+        hold = None
+        if k in kept:
+            i = kept.index(k)
+            hold = holds[i] if i < len(holds) else None
         options = []                            # (cost, replacement or None to remove)
-        if not model.refuses(a, b, [q]):
+        if k not in kept and not model.refuses(a, b, [q]):
             direct = model.check_and_cost(a, b, fa=fa, fb=fb, stops=True)
             if direct is not None:
                 options.append((direct, None))
@@ -1059,6 +1120,8 @@ def clear_stop_band(model: "MotionModel", path: list[np.ndarray],
                                                      + np.deg2rad(extra))
                 if not cell.within_limits(candidate):
                     break                       # further out on this side is no better
+                if hold is not None and not hold(candidate):
+                    continue
                 if (model.refuses(a, candidate, [q])
                         or model.refuses(candidate, b, [q])):
                     continue
@@ -1074,6 +1137,10 @@ def clear_stop_band(model: "MotionModel", path: list[np.ndarray],
             if found is not None:
                 options.append(found)
                 break                           # the nearer side worked
+        if not options and k in kept:
+            held += 1
+            k += 1
+            continue
         if not options:
             raise PlanningError(
                 f"waypoint {k} of {len(pts)} stops with joint 5 at "
@@ -1083,15 +1150,19 @@ def clear_stop_band(model: "MotionModel", path: list[np.ndarray],
         _, replacement = min(options, key=lambda o: o[0])
         if replacement is None:
             del pts[k]
+            kept = [m - 1 if m > k else m for m in kept]
             removed += 1                        # the point now at k is tested next
         else:
             pts[k] = replacement
             nudged += 1
             k += 1
-    if log and (removed or nudged):
+    keep[:] = kept
+    if log and (removed or nudged or held):
         log(f"      stop band: removed {removed} and moved {nudged} waypoints holding "
             f"joint 5 within {np.rad2deg(cell.stop_band_rad):g} deg of zero, "
-            f"{len(pts)} points")
+            f"{len(pts)} points"
+            + (f"; {held} flexible via{'' if held == 1 else 's'} left in it, being "
+               f"impossible to move out" if held else ""))
     return pts
 
 
@@ -1360,6 +1431,8 @@ def _refine(model: "MotionModel", path: list[np.ndarray], *, shortcut_seconds: f
             gun: "GunPreference | None" = None,
             check_step: float | None = None,
             deadline: "Deadline | None" = None, seed: int = 0,
+            keep: list[int] | None = None,
+            holds: list | None = None,
             log=print) -> tuple[list[np.ndarray], float | None]:
     """The whole post-processing chain, in the order the passes need to run.
 
@@ -1378,22 +1451,31 @@ def _refine(model: "MotionModel", path: list[np.ndarray], *, shortcut_seconds: f
     with the route.  It is gated on the polish budget rather than on its own switch alone:
     a leg deferring its refinement is one that may yet be discarded, and the trials are
     worth paying for once, on the leg that will ship.
+
+    ``keep`` are waypoints of ``path`` that every pass must leave in the route -- the
+    flexible vias of a route joined across them -- and it is rewritten in place to where
+    they stand in the route returned.  ``polish`` may relocate them and the stand-off may
+    back them off with the rest; nothing may delete them.  ``holds`` runs alongside it, one
+    test or ``None`` per kept point, which the passes that move a kept point respect --
+    see ``_refine_chain``.
     """
+    keep = keep if keep is not None else []
     if shortcut_seconds <= 0 and polish_seconds <= 0:
         log(f"      leaving {len(path)} points unrefined for now: no budget at this "
             f"stage, and the route may yet be discarded")
     else:
-        log(f"      refining {len(path)} points: up to {shortcut_seconds:g}s shortcutting "
-            f"then {polish_seconds:g}s polishing")
+        log(f"      refining {len(path)} points: up to "
+            f"{(relocate or Relocation()).limits_note(shortcut_seconds, polish_seconds)}")
     # ``seed`` is what makes a second attempt at the same leg a different attempt.  Both
     # passes here draw -- shortcut picks the stretch to cut, polish the waypoint to move --
     # and both default to a fixed generator, so without this a repeat would walk the same
     # draws to the same answer and the caller would be ranking a route against itself.
     # 0 is what each pass uses on its own, so a single attempt is what it always was.
     improved = shortcut(model, path, time_budget=shortcut_seconds, anchors=anchors,
-                        rng=np.random.default_rng(seed), log=log)
+                        attempts=(relocate or Relocation()).shortcut_attempts,
+                        rng=np.random.default_rng(seed), keep=keep, log=log)
     stagetrace.stage("shortcut", model, improved)
-    reduced = simplify(model, improved, log=log)
+    reduced = simplify(model, improved, log=log, keep=keep)
     stagetrace.stage("simplify", model, reduced)
     chosen = opening
     if polish_seconds > 0:
@@ -1423,10 +1505,11 @@ def _refine(model: "MotionModel", path: list[np.ndarray], *, shortcut_seconds: f
             model = fresh
         stagetrace.stage("stand off", model, reduced)
     polished = polish(model, reduced, time_budget=polish_seconds, relocate=relocate,
-                      rng=np.random.default_rng(seed + 1), log=log)
+                      rng=np.random.default_rng(seed + 1), keep=keep, holds=holds,
+                      log=log)
     stagetrace.stage("polish", model, polished)
     # Outside the budgets on purpose: a route refined with none still ships its stops.
-    cleared = clear_stop_band(model, polished, log=log)
+    cleared = clear_stop_band(model, polished, log=log, keep=keep, holds=holds)
     stagetrace.stage("stop band", model, cleared)
     if log and model.overreach_refusals:
         log(f"      {model.overreach_refusals} replacements refused for starting linear "
@@ -1529,10 +1612,10 @@ def _fill(cell: Cell, model: "MotionModel | None", a: np.ndarray, b: np.ndarray,
     flown linearly is filled as before and left to fail where failures are reported.
 
     The profile is asked of the model rather than taken from where the path came from,
-    and the difference is the point.  Every solver's edges do have a known type -- OMPL
-    only makes joint-space straight lines, and cannot make anything else -- but that is
-    how the edge was *planned*, and ``_split_runs`` decides how it will be *flown* from
-    where its ends sit.  An OMPL edge with both ends in the band ships linear.  On Path 1
+    and the difference is the point.  Every solver's edges do have a known type -- the
+    joint tree only makes joint-space straight lines, and cannot make anything else -- but
+    that is how the edge was *planned*, and ``_split_runs`` decides how it will be *flown*
+    from where its ends sit.  A joint-tree edge with both ends in the band ships linear.  On Path 1
     that is the whole route, and the edge in question has a blocked joint chord and a
     clear cartesian line: filling it on its provenance would sample a curve nothing can
     fly.
@@ -1558,8 +1641,8 @@ def _densify_marked(cell: Cell, path: list[np.ndarray], step: float,
                     ) -> tuple[list[np.ndarray], list[int]]:
     """A solver's handful of states filled in, plus where the points it was given ended up.
 
-    OMPL returns very few points -- four is typical -- and every pass downstream wants the
-    route rather than the tree's nodes.  The spacing is the same ``--check-step-deg`` the
+    A route can arrive as very few points -- a straight move is two -- and every pass
+    downstream wants the route rather than a search's nodes.  The spacing is the same ``--check-step-deg`` the
     checking uses, so consecutive points differ by less than anything here can resolve.
 
     The second return is the index in the dense list of each point of ``path``, in order.
@@ -1586,6 +1669,8 @@ def _densify_marked(cell: Cell, path: list[np.ndarray], step: float,
 def shortcut(model: "MotionModel", path: list[np.ndarray], *, time_budget: float = 2.0,
              rng: np.random.Generator | None = None,
              anchors: list[int] | None = None,
+             attempts: int = 0,
+             keep: list[int] | None = None,
              log=None) -> list[np.ndarray]:
     """Reshape a path to take less time, penalised for running close to the parts.
 
@@ -1630,9 +1715,16 @@ def shortcut(model: "MotionModel", path: list[np.ndarray], *, time_budget: float
     unset, the points handed in are taken to be the waypoints, which is what they are when
     nobody has densified yet.
 
-    Work is bounded by ``time_budget`` seconds; the result is always collision free, since
-    every replacement is checked before it is kept.
+    Work is bounded by ``attempts`` cuts tried where that is above zero, and otherwise by
+    ``time_budget`` seconds, which also decides whether the pass runs at all; the result
+    is always collision free, since every replacement is checked before it is kept.
+
+    ``keep`` are points of ``path`` no cut may delete, and it is rewritten in place to
+    where they stand in the route returned.  No cut spans one, so this pass never moves
+    them either -- ``polish`` is the pass that may -- and the route on each side of one is
+    shortened as though it were an end.  Each is a waypoint, so an anchor too.
     """
+    keep = keep if keep is not None else []
     if len(path) < 3 or time_budget <= 0:
         return [np.asarray(p, dtype=float).copy() for p in path]
 
@@ -1640,10 +1732,12 @@ def shortcut(model: "MotionModel", path: list[np.ndarray], *, time_budget: float
     max_step = model.max_step
     if anchors is None:
         dense, marks = _densify_marked(cell, path, max_step, model=model)
+        keep[:] = [marks[k] for k in keep]
     else:
         # Already dense: densifying again would be a no-op that invalidated the indices.
         dense = [np.asarray(p, dtype=float) for p in path]
         marks = sorted({0, len(dense) - 1, *(int(m) for m in anchors)})
+    marks[:] = sorted({*marks, *keep})
 
     # One clearance query per waypoint, cached: the geometry query dominates, so scoring a
     # candidate has to be arithmetic over remembered factors rather than fresh queries.
@@ -1692,7 +1786,7 @@ def shortcut(model: "MotionModel", path: list[np.ndarray], *, time_budget: float
     progress: list[tuple[int, float, float]] = []
     exhausted = False
 
-    while time.time() < deadline and len(dense) > 2:
+    while (tried < attempts if attempts > 0 else time.time() < deadline) and len(dense) > 2:
         # Half the attempts are aimed at a stop-band crossing while there is one to aim
         # at, and the aim quietly stops costing anything once there is not -- ``_band_span``
         # then finds nothing and the draw is the uniform one again.  Half rather than all
@@ -1700,17 +1794,21 @@ def shortcut(model: "MotionModel", path: list[np.ndarray], *, time_budget: float
         # band crossings are all forced would otherwise spend its whole budget proving it.
         span = (_band_span(model.cell, dense, rng)
                 if rng.random() < BAND_CUT_SHARE else None)
-        if span is None or span in refused:
-            span = _open_span(rng, len(dense), refused)
+        if span is None or span in refused or _straddles(span, keep):
+            span = _open_span(rng, len(dense), refused, keep)
             if span is None:
                 # Every span there is has been tried on the route as it stands.  The
                 # clock has nothing left to buy, so it is handed back rather than spent.
                 exhausted = True
                 break
         tried += 1
+        was = len(dense)
         if _try_cut(model, dense, fac, marks, rng, penalised, whole, span_cost,
                     span=span):
             cuts += 1
+            # Nothing kept lies inside the span, so everything past its start is past
+            # its end too, and moves by what the cut took out.
+            keep[:] = [k if k <= span[0] else k + len(dense) - was for k in keep]
             refused.clear()
             progress.append((tried, time.time() - started,
                              span_cost(0, len(dense) - 1)))
@@ -1726,12 +1824,22 @@ def shortcut(model: "MotionModel", path: list[np.ndarray], *, time_budget: float
         log(f"      shortcut: {cuts} cuts kept from {tried} attempts, "
             f"{detail} {before:.2f} -> {after:.2f} s ({gain:.0f}% better)"
             + _last_gain(progress)
-            + (f"; stopped {spent:.1f}s into its {time_budget:g}s, every span of the "
-               f"route having been tried since the last cut" if exhausted else ""))
+            + (f"; stopped {spent:.1f}s into its "
+               + (f"{attempts} attempts" if attempts > 0 else f"{time_budget:g}s")
+               + ", every span of the route having been tried since the last cut"
+               if exhausted else "")
+            + (f", {spent:.1f}s" if attempts > 0 and not exhausted else ""))
     return dense
 
 
-def _open_span(rng, n: int, refused: set[tuple[int, int]]) -> tuple[int, int] | None:
+def _straddles(span: tuple[int, int], keep) -> bool:
+    """Whether a cut of ``span`` would delete one of the points in ``keep``."""
+    i, j = span
+    return any(i < k < j for k in keep)
+
+
+def _open_span(rng, n: int, refused: set[tuple[int, int]],
+               keep: list[int] | None = None) -> tuple[int, int] | None:
     """A span ``(i, j)`` of an ``n``-point route not yet refused, or ``None`` if none is left.
 
     Uniform over the spans a cut could apply to, those with at least one point between
@@ -1739,19 +1847,26 @@ def _open_span(rng, n: int, refused: set[tuple[int, int]]) -> tuple[int, int] | 
     before -- so nothing about which cuts are proposed changes, only that one already
     refused is not proposed again.
 
+    ``keep`` are points no cut may delete -- a flexible via, joined into the route it sits
+    on (see ``toolpath._refine_pending``).  A span with one strictly inside is not a span a
+    cut could apply to, so it is neither drawn nor counted, and the draw stays uniform over
+    the ones that are: the spans lying wholly within one stretch between kept points.
+
     Drawn by rejection while most spans are open, which is nearly always: a dense route
     of 150 points has eleven thousand of them and a pass tries a few hundred.  Listed
     outright once fewer than half are, so the last few are found without drawing for them.
     """
-    total = (n - 1) * (n - 2) // 2
+    bounds = sorted({0, n - 1, *(k for k in (keep or ()) if 0 < k < n - 1)})
+    total = sum((b - a) * (b - a - 1) // 2 for a, b in zip(bounds, bounds[1:]))
     if len(refused) >= total:
         return None
     if 2 * len(refused) < total:
         while True:
             i, j = sorted(int(v) for v in rng.integers(0, n, size=2))
-            if j - i >= 2 and (i, j) not in refused:
+            if j - i >= 2 and (i, j) not in refused and not _straddles((i, j), bounds):
                 return i, j
-    left = [(i, j) for i in range(n - 2) for j in range(i + 2, n)
+    left = [(i, j) for a, b in zip(bounds, bounds[1:])
+            for i in range(a, b - 1) for j in range(i + 2, b + 1)
             if (i, j) not in refused]
     return left[int(rng.integers(len(left)))]
 
@@ -1964,9 +2079,9 @@ def _scored_points(cell: Cell, model: "MotionModel", path: list[np.ndarray],
 
     *Stops* are counted on a copy thinned back to ``step``, and have to be, because the
     point counts routes arrive with are facts about the searches rather than about the
-    routes: OMPL stops at four or so nodes, the tree hands back every station it validated
-    one ``tcp_check_mm`` apart.  Charging a ramp at each would rank the two searches on how
-    each reports itself.  Thinning is sound for counting -- how many stops a route of this
+    routes: a straight move is two points, the Cartesian tree hands back every station it
+    validated one ``tcp_check_mm`` apart.  Charging a ramp at each would rank the searches
+    on how each reports itself.  Thinning is sound for counting -- how many stops a route of this
     shape needs is a question about its geometry -- and unsound for pricing, which is the
     asymmetry this returns two lists to keep.
     """
@@ -2073,22 +2188,8 @@ def _path_cost(cell: Cell, path: list[np.ndarray], max_step: float,
     return (total + ramps) * _gun_factor(cell, gun, opening), plain + ramps
 
 
-def _make_program(cell: Cell, qa: np.ndarray, qb: np.ndarray) -> cl.CompositeInstruction:
-    program = cl.CompositeInstruction("DEFAULT")
-    program.setManipulatorInfo(cell.manip_info)
-    start = cl.MoveInstruction(
-        cl.WaypointPoly_wrap_StateWaypoint(cl.StateWaypoint(cell.joint_names, qa)),
-        cl.MoveInstructionType_FREESPACE, "DEFAULT")
-    program.push_back(cl.InstructionPoly_wrap_MoveInstruction(start))
-    goal = cl.MoveInstruction(
-        cl.WaypointPoly_wrap_JointWaypoint(cl.JointWaypoint(cell.joint_names, qb)),
-        cl.MoveInstructionType_FREESPACE, "DEFAULT")
-    program.push_back(cl.InstructionPoly_wrap_MoveInstruction(goal))
-    return program
-
-
-# How long one OMPL solve may run.  Tesseract's own default, and what this used to be
-# stuck with; see _set_planning_time for why changing it is awkward.
+# How long one sampling run may search where it is bounded by time rather than by
+# samples -- see ``SamplerBudget``.
 DEFAULT_PLANNING_TIME = 5.0
 # How many of a transit's candidate routes may be offered to ``_finish`` before the
 # transit is given up on -- see ``_finish_ranked``, which is where this is argued.  Here
@@ -2111,11 +2212,6 @@ DEFAULT_FINISH_ATTEMPTS = 4
 # opening could ever exhaust its block: a seed is a tree search of at least a fraction of a
 # second, and this is thousands of them.
 _SEED_BLOCK = 10_000
-
-# The rest of OMPLSolverConfig's documented defaults, used to recognise the struct.
-_SOLVER_SIGNATURE = (10, 0, 1)          # max_solutions, simplify, optimize
-_planning_time_warned = False
-_continuous_warned = False
 
 
 @dataclass
@@ -2182,13 +2278,13 @@ class Deadline:
 
 
 @dataclass
-class OmplBudget:
-    """How many sampling-planner runs a transit gets, and how long each may search.
+class SamplerBudget:
+    """How many joint-tree runs a transit gets, and how long each may search.
 
     Two phases, because the two things a run can be for are not the same job.
 
-    **Phase one is a choice between routes.**  RRTConnect returns the first path it finds
-    and which homotopy class that lands in is luck; no later pass can move a route to the
+    **Phase one is a choice between routes.**  The joint tree returns the first path it
+    finds and which homotopy class that lands in is luck; no later pass can move a route to the
     other side of an obstacle, so solving several times and keeping the cheapest is the
     only stage that can choose at all.  Every run is spent whether or not earlier ones
     succeeded -- stopping at the first success is exactly what this phase exists not to do.
@@ -2200,9 +2296,22 @@ class OmplBudget:
     carries its own per-run budget: a transit that beat phase one is usually one where
     restarting the tree is the problem, so the time that helps is a longer single search
     rather than another shake of the sampler.
+
+    **A run is bounded by samples, not seconds.**  ``phase_one_samples`` and
+    ``phase_two_samples`` are how many samples one run of the joint tree draws before it
+    is given up, and while either is above zero that phase's seconds do not bound the
+    run at all -- only the segment's own clock does.  The point is that a run abandoned
+    has made the same attempt on any machine and under any load, which a time limit
+    cannot say: the same 30 s drew 50 samples on one segment and 215 on another
+    (2026-11-30).  The defaults are the current build's median rate, 5.9 samples a
+    second over 67 runs that ended on the clock, times the seconds they replace, so a
+    median run costs about what it did.  A sample limit of 0 bounds the run by the
+    phase's seconds instead.
     """
     phase_one_runs: int = 5
     phase_one_seconds: float = DEFAULT_PLANNING_TIME
+    phase_one_samples: int = 180    # joint tree samples per phase-one run; 0 uses seconds
+    phase_two_samples: int = 1400   # ...per phase-two run
     # Phase two is no longer a stage of a transit -- the detour through the fallback
     # poses took its place.  These are what ``_recut_outside_band`` still spends: a gap
     # inside a Cartesian route is a small join at one fixed opening, and "any route" with
@@ -2210,7 +2319,7 @@ class OmplBudget:
     phase_two_max_runs: int = 15
     phase_two_seconds: float = DEFAULT_PLANNING_TIME
 
-    def capped(self, runs: int) -> "OmplBudget":
+    def capped(self, runs: int) -> "SamplerBudget":
         """This budget with each phase held to at most ``runs`` attempts.
 
         For the work a transit only reaches once its preferred answer has failed.  Phase
@@ -2228,139 +2337,12 @@ class OmplBudget:
                        phase_two_max_runs=min(self.phase_two_max_runs, runs))
 
 
-def _set_planning_time(profile: OMPLRealVectorMoveProfile, seconds: float) -> bool:
-    """Set the solver's per-run time limit.  Returns False if it could not be done.
-
-    ``OMPLSolverConfig`` is **not wrapped** by these bindings.  ``profile.solver_config``
-    comes back as a bare ``SwigPyObject`` -- a typed pointer with no members exposed -- and
-    the module defines no constructor, accessor or factory for the type, so there is no
-    supported way to reach ``planning_time`` from Python.  Nor is there a way round it:
-    ``OMPLMotionPlanner.terminate()`` exists but only ever *shortens* a solve, and the
-    binding's own warning says even that is unimplemented.
-
-    So this writes the field through the pointer, and earns the right to by proving it is
-    the right field first.  Rather than trusting a hard-coded offset, it scans for the
-    documented default layout -- ``planning_time`` immediately followed by
-    ``max_solutions=10``, ``simplify=false``, ``optimize=true`` -- and refuses to write
-    unless exactly one candidate matches.  It then reads the value back.  A build that
-    reorders the struct or changes its defaults produces no match, so the failure mode is
-    "declines to act", not "corrupts the neighbouring field".
-    """
-    try:
-        address = int(profile.solver_config)
-    except Exception:
-        return False
-
-    blob = ctypes.string_at(address, 128)
-    matches = []
-    for offset in range(0, len(blob) - 16, 8):
-        value = struct.unpack_from("<d", blob, offset)[0]
-        if abs(value - DEFAULT_PLANNING_TIME) > 1e-12:
-            continue
-        rest = (struct.unpack_from("<i", blob, offset + 8)[0],
-                blob[offset + 12], blob[offset + 13])
-        if rest == _SOLVER_SIGNATURE:
-            matches.append(offset)
-    if len(matches) != 1:
-        return False
-
-    ctypes.memmove(address + matches[0], struct.pack("<d", float(seconds)), 8)
-    # Re-fetch the pointer rather than reusing it: this also confirms the write landed on
-    # the profile's own member and not on a temporary copy handed out by the getter.
-    check = ctypes.string_at(int(profile.solver_config) + matches[0], 8)
-    return abs(struct.unpack("<d", check)[0] - float(seconds)) < 1e-12
-
-
-def _ompl_profile(segment_length: float,
-                  planning_time: float = DEFAULT_PLANNING_TIME,
-                  continuous_check: bool = False,
-                  log=None) -> OMPLRealVectorMoveProfile:
-    """The profile one OMPL run is made under.
-
-    ``continuous_check`` swaps the collision evaluator from ``DISCRETE`` to
-    ``LVS_CONTINUOUS``.  The default samples states along each edge and tests each one,
-    which is what lets a move step over a fixture: the resolution is
-    ``longest_valid_segment_length``, a single distance in **joint** space, and how far
-    that carries the tool depends entirely on which joint moved.  At 0.02 rad it is 31 to
-    42 mm on the arm joints against 14 to 21 mm at the wrist, at Path 1's start pose
-    (computed 2026-11-26 from the manifest's kinematics), so one figure is either wasteful
-    at the wrist or blind at the shoulder.  It is blind at the shoulder, and that is the
-    ``move 0 -> 1`` rejection: our own check bisects wherever the tool travels more than
-    ``--check-step-mm``, sees what the sampler stepped over, and refuses the route.
-
-    OMPL cannot be asked to measure the tool instead.  It plans over an abstract state
-    space and has no forward kinematics, so Cartesian displacement is not a quantity it
-    can compute; the places one would inject it -- a custom ``MotionValidator``, or an
-    override of ``StateSpace::validSegmentCount`` -- are not in these bindings, which
-    export the planner, the configurators and this profile and nothing else of OMPL's.
-
-    The continuous evaluator sidesteps the question rather than answering it: it sweeps
-    each sub-step instead of sampling it, so there are no gaps to step over whatever the
-    lever arm.  ``LVS_CONTINUOUS`` rather than ``CONTINUOUS`` because the sweep is a
-    linear interpolation of link transforms while a joint move carries the link along an
-    arc -- keeping the joint-space subdivision holds that approximation to a short step.
-
-    Off by default.  It is dearer per test than sampling, and OMPL's budget is already
-    what limits this cell, so it can buy fewer solutions found in exchange for fewer
-    rejected -- which of those wins is a question about a cell and not one to guess at.
-    """
-    global _planning_time_warned, _continuous_warned
-    profile = OMPLRealVectorMoveProfile()
-    profile.collision_check_config.longest_valid_segment_length = segment_length
-    if continuous_check:
-        if _LVS_CONTINUOUS is None:
-            if not _continuous_warned:
-                _continuous_warned = True
-                (log or print)(
-                    "      ! this build of the bindings does not expose "
-                    "CollisionEvaluatorType_LVS_CONTINUOUS; checks stay discrete")
-        else:
-            profile.collision_check_config.type = _LVS_CONTINUOUS
-    if abs(planning_time - DEFAULT_PLANNING_TIME) > 1e-12:
-        if not _set_planning_time(profile, planning_time) and not _planning_time_warned:
-            _planning_time_warned = True
-            (log or print)(
-                f"      ! cannot set the OMPL time limit with this build of the bindings; "
-                f"runs will use {DEFAULT_PLANNING_TIME:g}s, not {planning_time:g}s")
-    return profile
-
-
-def _extract(results) -> list[np.ndarray]:
-    """Read joint states out of a planner's result program.
-
-    Walks the instructions rather than going through ``toJointTrajectory``: indexing the
-    returned JointTrajectory trips a binding bug in the SWIG wrapper for JointState.
-    """
-    out: list[np.ndarray] = []
-
-    def visit(composite) -> None:
-        for i in range(len(composite)):
-            instr = composite[i]
-            if instr.isCompositeInstruction():
-                visit(cl.InstructionPoly_as_CompositeInstruction(instr))
-                continue
-            if not instr.isMoveInstruction():
-                continue
-            move = cl.InstructionPoly_as_MoveInstructionPoly(instr)
-            wp = move.getWaypoint()
-            if wp.isStateWaypoint():
-                pos = cl.WaypointPoly_as_StateWaypointPoly(wp).getPosition()
-            elif wp.isJointWaypoint():
-                pos = cl.WaypointPoly_as_JointWaypointPoly(wp).getPosition()
-            else:
-                continue
-            out.append(np.asarray(pos, dtype=float).reshape(-1))
-
-    visit(results)
-    return out
-
-
 def _capture(record: list | None, path: list[np.ndarray]) -> list[np.ndarray]:
     """Note the route a leg started from, before any of it is optimised away.
 
     The refinement passes rewrite a route heavily -- shortcutting bows it away from the
-    parts and reduction throws most of its waypoints out -- so the sampling planner's own
-    answer is gone by the time anything downstream sees it.  Keeping it is what lets the
+    parts and reduction throws most of its waypoints out -- so the search's own answer is
+    gone by the time anything downstream sees it.  Keeping it is what lets the
     two be compared.
     """
     if record is not None:
@@ -2504,12 +2486,11 @@ def _retune_opening(cell: Cell, runs: list[Run], opening: float | None, *,
 
 
 def plan_freespace(cell: Cell, qa: np.ndarray, qb: np.ndarray, *,
-                   ompl: OmplBudget | None = None, segment_length: float = 0.02,
-                   check_step: float = 0.05, continuous_check: bool = False,
+                   sampling: SamplerBudget | None = None,
+                   check_step: float = 0.05,
                    fallback_find=None,
                    fallback_runs: int = 0,
                    shortcut_seconds: float = 2.0, polish_seconds: float = 5.0,
-                   planning_time: float = DEFAULT_PLANNING_TIME,
                    openings: list[float] | None = None,
                    main_openings: int = 5, extra_openings: int = 0,
                    opening_round_mm: float = 0.0,
@@ -2551,12 +2532,11 @@ def plan_freespace(cell: Cell, qa: np.ndarray, qb: np.ndarray, *,
     Consecutive legs sharing an opening come back as one leg of the output, so a detour the
     gun never changes on is one leg and not three.
 
-    ``record``, if given, is extended with each leg's route as the sampling planner
-    returned it, one entry per returned leg and in the same order.  Failed attempts leave
+    ``record``, if given, is extended with each leg's route as its search returned it, one entry per returned leg and in the same order.  Failed attempts leave
     nothing behind: only the openings that were actually used contribute.
 
-    ``fallback_runs`` caps the sampling-planner budget for everything past the direct
-    transit -- see ``OmplBudget.capped``.  That tail is where nearly all of the worst case
+    ``fallback_runs`` caps the joint tree's budget for everything past the direct
+    transit -- see ``SamplerBudget.capped``.  That tail is where nearly all of the worst case
     sits, and it is also where the full budget buys least.
 
     ``deadline`` is the wall clock for this segment.  Every budget here is a budget for
@@ -2581,8 +2561,11 @@ def plan_freespace(cell: Cell, qa: np.ndarray, qb: np.ndarray, *,
     ``_retune_opening``.  Every leg goes through it, however it was found, because every
     leg is one route at one opening by the time it gets here.
     """
-    ompl = ompl or OmplBudget()
-    reduced = ompl.capped(fallback_runs)
+    sampling = sampling or SamplerBudget()
+    reduced = sampling.capped(fallback_runs)
+    if joint is None:
+        from .jointtree import JointBudget      # deferred: jointtree.py reads this module
+        joint = JointBudget()
     deadline = deadline or Deadline()
 
     def tuned(legs: list) -> list:
@@ -2627,10 +2610,8 @@ def plan_freespace(cell: Cell, qa: np.ndarray, qb: np.ndarray, *,
     # behind for a leg that never shipped, and the caller pairs the two by position.
     raw: list = []
     try:
-        runs, opening = _plan_direct(cell, qa, qb, ompl=ompl,
-                                     segment_length=segment_length,
+        runs, opening = _plan_direct(cell, qa, qb, sampling=sampling,
                                      check_step=check_step,
-                                     continuous_check=continuous_check,
                                      shortcut_seconds=shortcut_seconds,
                                      polish_seconds=polish_seconds,
                                      zone=zone, direct_clearance=direct_clearance,
@@ -2668,8 +2649,7 @@ def plan_freespace(cell: Cell, qa: np.ndarray, qb: np.ndarray, *,
         # stronger condition than the direct transit's and can fail where that passed.
         raise gave_up(PlanningError(
             "no gun opening leaves the transit's ends and its fallback poses clear"))
-    cfg = _LegSettings(ompl=reduced, segment_length=segment_length,
-                       check_step=check_step, continuous_check=continuous_check,
+    cfg = _LegSettings(sampling=reduced, check_step=check_step,
                        direct_clearance=direct_clearance, zone=zone,
                        cartesian=cartesian, joint=joint, relocate=relocate, gun=gun,
                        stand_off=stand_off, finish_attempts=finish_attempts,
@@ -2698,17 +2678,15 @@ class _LegSettings:
     held here varies from leg to leg; what does is the pair of states, the gun opening,
     and whether the leg is one the Cartesian tree owns.
     """
-    ompl: OmplBudget
-    segment_length: float
+    sampling: SamplerBudget
     check_step: float
-    continuous_check: bool
     direct_clearance: float
     zone: "LinearZone | None"
     cartesian: "CartesianBudget | None"
-    # Which planner the detour's traverse leg uses.  The two extractions have no sampling
-    # planner at all -- the Cartesian tree is their only solver -- so this reaches one leg
-    # of three, which is the same reach it has on a direct transit.
-    joint: "JointBudget | None"
+    # The joint tree the detour's traverse leg is searched with.  The two extractions have
+    # no joint search at all -- the Cartesian tree is their only solver -- so this reaches
+    # one leg of three, which is the same reach it has on a direct transit.
+    joint: "JointBudget"
     relocate: "Relocation | None"
     gun: "GunPreference | None"
     stand_off: "StandOff | None"
@@ -2746,8 +2724,8 @@ def _tree_leg(cell: Cell, qa: np.ndarray, qb: np.ndarray, *, opening: float | No
     This is the leg between a locator and that locator's **own** fallback pose, which is
     the extraction from the pocket the locator sits in.  The tree is the only solver asked
     for it, on purpose: it steers along the tool's own straight line with orientations
-    drawn near the endpoints', which is the shape a pull-back out of a pocket has.  OMPL
-    samples the joint space uniformly and has nothing drawing it into the gap beside the
+    drawn near the endpoints', which is the shape a pull-back out of a pocket has.  The
+    joint tree samples the joint space and has nothing drawing it into the gap beside the
     fixture, so on this leg in particular it is both the slower solver and the one more
     likely to come back with a route that swings the gun across the panel on its way out.
 
@@ -2828,7 +2806,7 @@ def _plan_detour(cell: Cell, qa: np.ndarray, qb: np.ndarray, *, poses: list,
 
     **Each leg has its own solver.**  A locator to its own fallback goes to the Cartesian
     tree alone -- see ``_tree_leg`` -- and the traverse between the two fallbacks goes to
-    the joint solver, whichever search occupies that slot, on **phase two's** budget: the
+    the joint tree on **phase two's** budget: the
     straight chord first, then the sampling runs ``--phase-two-max-runs`` and
     ``--phase-two-solve-seconds`` describe.  Phase two's job is what this function took
     over, so phase two's figures are the ones its legs spend; phase one's runs buy a choice
@@ -2904,24 +2882,25 @@ def _plan_detour(cell: Cell, qa: np.ndarray, qb: np.ndarray, *, poses: list,
     # the figure governing this leg: phase one's runs buy a choice between homotopy classes
     # and are dealt round the gun openings, and a detour leg has one opening pinned and no
     # choice to make -- it needs a route to exist.  That is phase two's question, and
-    # ``OmplBudget`` already says what the budget for it is for: "a transit that beat phase
+    # ``SamplerBudget`` already says what the budget for it is for: "a transit that beat phase
     # one is usually one where restarting the tree is the problem, so the time that helps is
     # a longer single search rather than another shake of the sampler".
     #
     # It also decouples the leg from a phase one turned down to nothing, which left the one
     # solver that can cross an inverse-kinematics branch not merely unpreferred but unbuilt.
-    traverse_ompl = replace(cfg.ompl,
-                            phase_one_runs=cfg.ompl.phase_two_max_runs,
-                            phase_one_seconds=cfg.ompl.phase_two_seconds)
+    traverse_runs = replace(cfg.sampling,
+                            phase_one_runs=cfg.sampling.phase_two_max_runs,
+                            phase_one_seconds=cfg.sampling.phase_two_seconds,
+                            phase_one_samples=cfg.sampling.phase_two_samples)
 
     # The tree is kept only where even that leaves nothing to search with.  Both budgets at
     # zero means there is no joint solver to hand the leg to, and the straight chord on its
     # own is a worse answer than the wrong solver.
     traverse = None
-    if traverse_ompl.phase_one_runs <= 0:
+    if traverse_runs.phase_one_runs <= 0:
         traverse = cfg.cartesian
         if traverse is not None and traverse.enabled:
-            log("      no sampling runs in phase two's budget either, so the traverse "
+            log("      no joint tree runs in phase two's budget either, so the traverse "
                 "between the poses keeps the cartesian tree for want of a joint solver")
 
     options = list(openings.all)
@@ -2972,16 +2951,18 @@ def _plan_detour(cell: Cell, qa: np.ndarray, qb: np.ndarray, *, poses: list,
                 f"change there, so the legs either side of it fly at one opening")
         lock[i] = lock[i - 1] + (0 if frozen else 1)
 
-    jointly = JOINTED if cfg.joint is not None else SAMPLED
-    middle = STEERED if (traverse is not None and traverse.enabled) else jointly
+    middle = STEERED if (traverse is not None and traverse.enabled) else JOINTED
     solvers = (f"the legs out of the locators by the cartesian tree, the rest by {middle}"
                if any(own) else f"every leg by {middle}")
     # Phase two's figures, since those are the ones the traverse now spends -- a line
     # quoting phase one's would not describe any leg of this.
-    runs = traverse_ompl.phase_one_runs
+    runs = traverse_runs.phase_one_runs
     log(f"      detour: {n} legs through {', '.join(names[1:-1])} over "
         f"{_openings_note(options)}, {solvers}, at up to {runs} sampling run"
-        f"{'' if runs == 1 else 's'} of {traverse_ompl.phase_one_seconds:g}s per leg")
+        f"{'' if runs == 1 else 's'} of "
+        + _run_limit_note(traverse_runs.phase_one_seconds,
+                          traverse_runs.phase_one_samples)
+        + " per leg")
 
     solved: list[list[Run] | None] = [None] * n
     raws: list[list[np.ndarray]] = [[] for _ in range(n)]
@@ -3019,16 +3000,14 @@ def _plan_detour(cell: Cell, qa: np.ndarray, qb: np.ndarray, *, poses: list,
                 else:
                     with cell.gun_opening(opening):
                         runs, _ = _plan_direct(
-                            cell, points[i], points[i + 1], ompl=traverse_ompl,
-                            segment_length=cfg.segment_length,
+                            cell, points[i], points[i + 1], sampling=traverse_runs,
                             check_step=cfg.check_step,
-                            continuous_check=cfg.continuous_check,
                             shortcut_seconds=0.0, polish_seconds=0.0,
                             zone=cfg.zone,
                             cartesian=(None if traverse is None else replace(
                                 traverse, seed=traverse.seed + block * _SEED_BLOCK)),
-                            joint=(None if cfg.joint is None else replace(
-                                cfg.joint, seed=cfg.joint.seed + block * _SEED_BLOCK)),
+                            joint=replace(cfg.joint,
+                                          seed=cfg.joint.seed + block * _SEED_BLOCK),
                             direct_clearance=cfg.direct_clearance,
                             relocate=cfg.relocate,
                             finish_attempts=cfg.finish_attempts,
@@ -3290,6 +3269,11 @@ def _opening_stream(named: list[float] | None, widest: float, round_mm: float,
             return
 
 
+def _run_limit_note(seconds: float, samples: int) -> str:
+    """What one sampling run is bounded by, for the log: its samples, or its seconds."""
+    return f"{samples} samples" if samples > 0 else f"{seconds:g}s"
+
+
 def _openings_note(cycle: list[float | None]) -> str:
     """``3 gun openings``, for a log line that has to say how wide a rotation is."""
     if len(cycle) == 1:
@@ -3300,10 +3284,9 @@ def _openings_note(cycle: list[float | None]) -> str:
 def _pose_block(cell: Cell, poses: list[tuple[str, np.ndarray]]) -> str | None:
     """Why one of these poses is unusable at the gun's current opening, or ``None``.
 
-    The sampling planner discovers this for itself -- "Goal state is in collision", then a
-    run spent failing to seed the goal tree -- but only after the whole time budget has
-    gone, and every further run at that opening reaches the same answer just as slowly.
-    Two contact queries settle it first.
+    The joint tree refuses such a pose at the start of every run -- "an endpoint is
+    already in collision" -- so every run at that opening reaches the same answer, and the
+    Cartesian tree spends its budget before it does.  Two contact queries settle it first.
 
     Every pose the leg is pinned to is worth checking, not just the goal.  A transit
     leaving a weld is planned at the opening the gun leaves with, and it is the *start*
@@ -3379,11 +3362,11 @@ def _opening_lists(cell: Cell, named: list[float] | None,
 def _route_fault(cell: Cell, path: list[np.ndarray], check_step: float) -> str | None:
     """The first move of a raw planner route that is not clear here, or ``None``.
 
-    A sampling planner validates its own route, but not under this criterion.  OMPL walks
-    a uniform joint-space grid at ``--segment-length-rad``; ``segment_collides`` walks the
-    same kind of grid and then bisects wherever the tool moves further than
-    ``--check-step-mm``, which where the arm is long is several times finer.  So a route
-    can be valid to the planner and blocked here.
+    The joint tree validates every edge with ``segment_collides``, so a route it returns
+    cannot fail this; asking anyway is what makes a bookkeeping mistake -- trees stitched
+    in the wrong order, a recut joined at the wrong state -- a refusal here rather than a
+    route that ships blocked.  ``segment_collides`` walks a uniform joint-space grid and
+    then bisects wherever the tool moves further than ``--check-step-mm``.
 
     Nothing downstream re-establishes the difference.  ``_path_cost`` scores the route with
     ``segment_cost``, which says outright that it assumes the segment already known clear,
@@ -3397,9 +3380,8 @@ def _route_fault(cell: Cell, path: list[np.ndarray], check_step: float) -> str |
 
     **The refusal says which test made it**, because the two call for different remedies
     and the message used to name only the move.  The tool-space subdivision is a
-    *resolution* disagreement, a state the planner's own joint-space step carried the tool
-    across, and is what ``--segment-length-rad`` and ``--check-step-mm`` trade against each
-    other.  The joint grid is neither, the cell's grid being the coarser of the two --
+    *resolution* disagreement, a state a joint-space step carried the tool across, and is
+    what ``--check-step-deg`` and ``--check-step-mm`` trade against each other.  The joint grid is neither, the cell's grid being the coarser of the two --
     contact there is a state the planner should have seen, and is worth knowing about for
     that reason.
 
@@ -3427,9 +3409,8 @@ def _route_fault(cell: Cell, path: list[np.ndarray], check_step: float) -> str |
 
 
 # Which search a solution came from.  Reporting only: they are ranked on cost alone.
-SAMPLED = "the sampling planner"
 STEERED = "the cartesian tree"
-JOINTED = "the joint tree"       # the sampling planner's slot, run by weldpath.jointtree
+JOINTED = "the joint tree"       # the sampling slot, run by weldpath.jointtree
 
 
 @dataclass
@@ -3450,7 +3431,7 @@ class _Solution:
     plain: float
     route: list[np.ndarray]
     opening: float | None = None
-    source: str = SAMPLED
+    source: str = JOINTED
 
 
 def _cheapest(candidates: list[_Solution], log) -> _Solution:
@@ -3576,45 +3557,38 @@ def _interleave(first: int, second: int) -> list[bool]:
 
 @dataclass
 class _Sampler:
-    """The two sampling-planner phases, asked of whichever pair of endpoints is wanted.
+    """The two joint-tree phases, asked of whichever pair of endpoints is wanted.
 
     ``_plan_direct`` asks them of the whole transit; ``_recut_outside_band`` asks them
     again of the stretches of a Cartesian route that lie outside the band.  Both want the
     same thing -- every phase-one run spent and the cheapest kept, then phase two only if
-    nothing solved at all -- under the same budgets, the same profile settings and the
-    same reporting.  Holding that here is what lets the recut use *the* phase one and
-    phase two rather than a second copy of them that drifts as this one is tuned.
+    nothing solved at all -- under the same budgets and the same reporting.  Holding that
+    here is what lets the recut use *the* phase one and phase two rather than a second copy
+    of them that drifts as this one is tuned.
 
     ``openings`` is what the two phases draw the gun from: phase one deals its runs round
     ``main``, phase two walks ``extra``.  A caller whose route is already committed to one
     opening passes its own single-value rotation instead -- the recut does, its stretches
     belonging to a route that will be flown at one gun state whatever this finds for them.
 
-    ``message`` is the planner's own words for the last failure.  It is left on the object
+    ``message`` is the search's own words for the last failure.  It is left on the object
     rather than returned because only the last one is ever quoted, and threading it back
     out of every call to say the same thing is noise.
     """
     cell: Cell
-    ompl: OmplBudget
-    segment_length: float
+    sampling: SamplerBudget
     check_step: float
-    # For scoring only.  Nothing here plans differently because of it: OMPL cannot produce
-    # linear motion, so the zone says how the route it returns will be flown, not how it
-    # is searched for.  See _path_cost.
+    # For scoring only.  The joint tree's edges are joint chords, so the zone says how the
+    # route it returns will be flown, not how it is searched for.  See _path_cost.
     zone: "LinearZone | None" = None
     openings: GunOpenings = field(default_factory=lambda: GunOpenings.pinned(None))
     # For scoring only as well, and for the same reason: the gun's weight decides between
     # routes found at different openings, and nothing searches differently because of it.
     gun: "GunPreference | None" = None
     deadline: Deadline = field(default_factory=Deadline)
-    continuous_check: bool = False
-    # Set, every run here is the joint-space tree instead of OMPL -- ``--joint-tree``.
-    # It sits on the sampler rather than beside it because what is being swapped is the
-    # *solver for a pair of endpoints*, and every caller that wants one comes through
-    # here: phase one, phase two, and the recut's gap joins.  Both budgets travel
-    # together so a run can say which it used, and ``OmplBudget``'s run counts and
-    # per-run seconds still bound the search -- it is the same question asked the same
-    # number of times, by a different planner.
+    # The joint tree every run here is: phase one, phase two, and the recut's gap joins.
+    # ``SamplerBudget``'s run counts and per-run limits say how often it is asked and for
+    # how long; this says how it searches.  ``None`` is the tree's own defaults.
     joint: "JointBudget | None" = None
     log: object = print
     message: str = ""
@@ -3628,17 +3602,20 @@ class _Sampler:
     # per-run clock each time.  A counter rather than the run index because ``phase_one``,
     # ``phase_two`` and the recut's gap joins all reach ``_run`` and only two of them have
     # an index to offer; it is reset per sampler, so a transit is still reproducible.
-    # OMPL needs none of this: its generator is its own and these bindings do not reach it,
-    # which is why its runs already differ.
     joint_runs: int = 0
     # How many runs of this phase may be in the air at once, or ``None`` for the run's
-    # own setting.  Only ever more than one where ``joint`` is set: see ``phase_one``.
+    # own setting.  See ``phase_one``.
     workers: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.joint is None:
+            from .jointtree import JointBudget      # deferred: jointtree.py reads this module
+            self.joint = JointBudget()
 
     def phase_one(self, qa: np.ndarray, qb: np.ndarray,
                   label: str = "phase 1",
                   rotation: list | None = None) -> list[_Solution]:
-        """Every run, spent whether or not earlier ones solved.  See ``OmplBudget``.
+        """Every run, spent whether or not earlier ones solved.  See ``SamplerBudget``.
 
         The runs are dealt round the rotation, one opening each and back to the first when
         it runs out, so a transit that is hopeless at the opening it arrives with no longer
@@ -3652,22 +3629,16 @@ class _Sampler:
         changes what the phase costs and not what it finds.  ``phase_two`` is the opposite
         on both counts and is left alone: it stops at the first solution, so running its
         runs together would spend every one of them to find what one of them found.
-
-        **Only where the joint tree is the planner.**  An OMPL run calls
-        ``Cell.sync_env`` -- it has to, the planner being handed the environment and
-        reading the gun opening off its current state -- and that writes to the one object
-        every thread here shares.  Nothing in ``Cell.worker`` makes that safe and nothing
-        could, short of a second environment per worker, which is the cost threads were
-        chosen to avoid.  So a sampler running OMPL runs its phase one exactly as it did.
         """
-        if self.ompl.phase_one_runs <= 0:
+        if self.sampling.phase_one_runs <= 0:
             return []
         cycle = list(rotation if rotation is not None else self.openings.main) or [None]
-        runs = self.ompl.phase_one_runs
-        threads = (parallel.threads(runs, self.workers) if self.joint is not None
-                   else 1)
-        self.log(f"      {label}: {runs} runs of "
-                 f"{self.ompl.phase_one_seconds:g}s each over {_openings_note(cycle)}, "
+        runs = self.sampling.phase_one_runs
+        threads = parallel.threads(runs, self.workers)
+        seconds, samples = self._per_run(self.sampling.phase_one_seconds,
+                                         self.sampling.phase_one_samples)
+        limit = _run_limit_note(self.sampling.phase_one_seconds, samples)
+        self.log(f"      {label}: {runs} runs of {limit} each over {_openings_note(cycle)}, "
                  f"keeping the cheapest that solves"
                  + (f", {threads} at once" if threads > 1 else ""))
         # Seeds are handed out here rather than drawn from the counter inside the run, so
@@ -3683,11 +3654,10 @@ class _Sampler:
             def job(log) -> "_Solution | None":
                 if self.deadline.expired:
                     return None
-                return self._run(qa, qb,
-                                 self.deadline.clamp(self.ompl.phase_one_seconds),
+                return self._run(qa, qb, self.deadline.clamp(seconds),
                                  f"{label} run {index + 1}",
                                  cycle[index % len(cycle)],
-                                 cell=view, seed=first + index, log=log)
+                                 cell=view, seed=first + index, log=log, samples=samples)
 
             return job
 
@@ -3709,8 +3679,8 @@ class _Sampler:
         offer.  With nothing left to walk there is nothing here to do, and saying so is
         better than a run that repeats one.
 
-        ``cartesian_run`` is the short Cartesian search, spread evenly through the
-        sampling runs rather than queued behind them.  Either kind ends the phase by
+        ``cartesian_run`` is the short Cartesian search, spread evenly through the joint
+        tree's runs rather than queued behind them.  Either kind ends the phase by
         solving, so an order that ran one kind out first would decide by the ordering
         which kind ever got a turn.  Each kind walks the openings from the top of the
         list, so both spend their first and best attempt on the best opening left.
@@ -3720,25 +3690,28 @@ class _Sampler:
             self.log(f"      {label}: no gun opening left that phase one has not already "
                      f"had its runs at")
             return []
-        ompl_runs = max(self.ompl.phase_two_max_runs, 0)
+        joint_runs = max(self.sampling.phase_two_max_runs, 0)
         tree_runs = max(cartesian_runs, 0) if cartesian_run is not None else 0
-        if not ompl_runs and not tree_runs:
+        if not joint_runs and not tree_runs:
             return []
-        self.log(f"      {label}: up to {ompl_runs} runs of "
-                 f"{self.ompl.phase_two_seconds:g}s each over {_openings_note(cycle)}"
+        seconds, samples = self._per_run(self.sampling.phase_two_seconds,
+                                         self.sampling.phase_two_samples)
+        limit = _run_limit_note(self.sampling.phase_two_seconds, samples)
+        self.log(f"      {label}: up to {joint_runs} runs of {limit} each over "
+                 f"{_openings_note(cycle)}"
                  + (f", with {tree_runs} Cartesian search"
                     f"{'' if tree_runs == 1 else 'es'} spread through them" if tree_runs
                     else "")
                  + ", stopping at the first solution")
         used = tree_used = 0
-        for is_ompl in _interleave(ompl_runs, tree_runs):
+        for is_joint in _interleave(joint_runs, tree_runs):
             if self.deadline.ran_out(self.log, f"{label} after {used + tree_used} runs"):
                 return []
-            if is_ompl:
+            if is_joint:
                 used += 1
-                found = self._run(qa, qb,
-                                  self.deadline.clamp(self.ompl.phase_two_seconds),
-                                  f"{label} run {used}", cycle[(used - 1) % len(cycle)])
+                found = self._run(qa, qb, self.deadline.clamp(seconds),
+                                  f"{label} run {used}", cycle[(used - 1) % len(cycle)],
+                                  samples=samples)
             else:
                 tree_used += 1
                 found = cartesian_run(cycle[(tree_used - 1) % len(cycle)], tree_used)
@@ -3758,82 +3731,36 @@ class _Sampler:
                       or self.phase_two(qa, qb, f"{prefix}phase 2", rotation=rotation))
         return _cheapest(candidates, self.log) if candidates else None
 
-    def _run(self, qa: np.ndarray, qb: np.ndarray, planning_time: float,
-             label: str, opening: float | None = None, *,
+    def _per_run(self, seconds: float, samples: int) -> tuple[float, int]:
+        """One run's limits: its samples where set, otherwise its seconds.
+
+        A run with a sample limit has no time limit of its own -- it gets the segment's
+        clock and nothing shorter, so what it is given up after is the number of samples
+        it drew.  A sample limit of 0 asks for a run bounded by ``seconds`` instead.
+        """
+        if samples > 0:
+            return float("inf"), int(samples)
+        return seconds, 0
+
+    def _run(self, qa: np.ndarray, qb: np.ndarray, seconds: float,
+             label: str, opening: float | None, *,
              cell: Cell | None = None, seed: int | None = None,
-             log=None) -> _Solution | None:
-        """One sampling-planner solve, scored and reported.  ``None`` when it did not solve.
+             log=None, samples: int = 0) -> _Solution | None:
+        """One joint-tree run, scored and reported.  ``None`` when it did not solve.
+
+        ``samples`` above zero is how many samples the search may draw, in place of the
+        tree's own ``max_iters``; see :meth:`_per_run`.
 
         ``cell``, ``seed`` and ``log`` are what a run needs to be one of several in the
         air: the cell it may touch, the seed it must use rather than draw, and where its
-        lines go.  All three default to the sampler's own, which is the sequential call
-        this has always been.  Only the joint tree accepts them -- an OMPL run moves the
-        environment and so is never one of several; see ``phase_one``.
-        """
-        if self.joint is not None:
-            return self._run_joint(qa, qb, planning_time, label, opening,
-                                   cell=cell, seed=seed, log=log)
-        with self.cell.gun_opening(opening):
-            # The gun is not an inverse-kinematics variable but it is very much a state
-            # one, and the planner reads the state the environment is holding rather than
-            # anything in the program it is handed.  Loading a pose here is what puts this
-            # run's opening in front of it; before, the run inherited whatever the last
-            # collision query happened to have left there.  ``sync_env`` rather than
-            # ``set_state`` because collision checking no longer moves the environment
-            # at all, and this is one of the few places that has to.
-            self.cell.sync_env(qa)
-            profiles = ProfileDictionary()
-            profiles.addProfile(OMPL_NAMESPACE, "DEFAULT",
-                                _ompl_profile(self.segment_length, planning_time,
-                                              self.continuous_check, self.log))
-            request = PlannerRequest()
-            request.env = self.cell.env
-            request.instructions = _make_program(self.cell, qa, qb)
-            request.profiles = profiles
-            t0 = time.time()
-            response = OMPLMotionPlanner(OMPL_NAMESPACE).solve(request)
-            dt = time.time() - t0
-            note = _gun_note(opening)
-            if not response.successful:
-                self.message = str(response.message)
-                self.log(f"      {label}{note}: {self.message} ({dt:.1f}s)")
-                return None
-            raw = _extract(response.results)
-            fault = _route_fault(self.cell, raw, self.check_step)
-            if fault is not None:
-                self.message = (f"returned a route that is not clear under this cell's "
-                                f"own check ({fault})")
-                self.log(f"      {label}{note}: {self.message} ({dt:.1f}s)")
-                return None
-            cost, plain = _path_cost(self.cell, raw, self.check_step, zone=self.zone,
-                                     gun=self.gun, opening=opening)
-        self.log(f"      {label}{note}: solved in {dt:.1f}s ({len(raw)} raw points, "
-                 f"cost {cost:.2f} s against {plain:.2f} s unpenalised)")
-        return _Solution(cost, plain, raw, opening)
+        lines go.  All three default to the sampler's own, which is the sequential call.
 
-    def _run_joint(self, qa: np.ndarray, qb: np.ndarray, planning_time: float,
-                   label: str, opening: float | None, *,
-                   cell: Cell | None = None, seed: int | None = None,
-                   log=None) -> _Solution | None:
-        """:meth:`_run` through the joint-space tree -- ``--joint-tree``.
-
-        The same question, the same budget and the same scoring, so a run of this is
-        comparable with a run of OMPL on the figures in the log.  Three differences are
-        deliberate and worth knowing when reading those figures:
-
-        * **No ``sync_env``.**  That exists because OMPL is handed ``cell.env`` and reads
-          the gun opening off the state the environment is holding.  This search reads the
-          cell, which the ``gun_opening`` block above has already set, so moving the
-          environment would be 2.6-4.6 ms of bookkeeping nobody then queries.
-        * **``_route_fault`` is still asked**, although the tree validated every edge with
-          exactly that call and so cannot fail it.  Keeping it means the two solvers are
-          judged by one test rather than on trust, and a refusal here would be a real
-          bookkeeping bug rather than a resolution disagreement.  It is nearly free: the
-          states are one check step apart and the cell remembers a contact test per state.
-        * **The route arrives dense**, every station the search validated, where OMPL
-          returns four points typical.  ``_densify_marked`` hands a stretch already inside
-          the spacing straight through, so this costs nothing downstream -- it is the same
-          footing a Cartesian-tree route arrives on.
+        ``_route_fault`` is still asked of the route, although the tree validated every
+        edge with exactly that call and so cannot fail it: a refusal here would be a real
+        bookkeeping bug.  It is nearly free -- the states are one check step apart and the
+        cell remembers a contact test per state.  The route arrives dense, every station
+        the search validated; ``_densify_marked`` hands a stretch already inside the
+        spacing straight through, so that costs nothing downstream.
         """
         from .jointtree import plan_joint      # deferred: jointtree.py reads this module
         cell = self.cell if cell is None else cell
@@ -3841,7 +3768,7 @@ class _Sampler:
         t0 = time.time()
         note = _gun_note(opening)
         # The configured seed is the *first* run's, so a single-run phase reproduces what
-        # ``--joint-tree`` would give on its own and a multi-run phase walks on from there.
+        # the joint tree would give on its own and a multi-run phase walks on from there.
         # A caller running several at once hands the seed in instead, having dealt them
         # out before any of them started -- a counter read and bumped here would make a
         # run's seed depend on which other runs happened to reach this line first.
@@ -3864,8 +3791,10 @@ class _Sampler:
             try:
                 route = plan_joint(cell, qa, qb, max_step=self.check_step,
                                    label=f"{label}{note}",
-                                   budget=replace(self.joint, seconds=planning_time,
-                                                  seed=seed))
+                                   budget=replace(self.joint, seconds=seconds,
+                                                  seed=seed,
+                                                  max_iters=(samples if samples > 0
+                                                             else self.joint.max_iters)))
             except PlanningError as exc:
                 self.message = str(exc)
                 log(f"      {label}{at}: {self.message} "
@@ -3887,9 +3816,8 @@ class _Sampler:
         return _Solution(cost, plain, route, opening, JOINTED)
 
 
-def _plan_direct(cell: Cell, qa: np.ndarray, qb: np.ndarray, *, ompl: OmplBudget,
-                 segment_length: float, check_step: float,
-                 continuous_check: bool = False,
+def _plan_direct(cell: Cell, qa: np.ndarray, qb: np.ndarray, *,
+                 sampling: SamplerBudget, check_step: float,
                  shortcut_seconds: float, polish_seconds: float,
                  zone: LinearZone | None = None,
                  direct_clearance: float = 0.0,
@@ -3928,8 +3856,7 @@ def _plan_direct(cell: Cell, qa: np.ndarray, qb: np.ndarray, *, ompl: OmplBudget
     deadline = deadline or Deadline()
 
     # The clear straight line first, at each opening in turn.  It is normally the best
-    # answer there is -- a sampling planner asked to improve on it can only return it
-    # again -- and a collision sweep is nothing beside a phase of solves, so it is worth
+    # answer there is -- a search asked to improve on it can only return it again -- and a collision sweep is nothing beside a phase of solves, so it is worth
     # asking of every opening before any of them is searched.
     for opening in openings.main:
         with cell.gun_opening(opening):
@@ -3952,8 +3879,8 @@ def _plan_direct(cell: Cell, qa: np.ndarray, qb: np.ndarray, *, ompl: OmplBudget
                     continue
             # "Clear" and "sensible" part company when the line grazes a panel, so when
             # the penalty says this one does, the same pass that stands other routes off
-            # is given a chance to bow it away -- there is nothing for OMPL to do here,
-            # but plenty for relocation.
+            # is given a chance to bow it away -- there is nothing for a search to do
+            # here, but plenty for relocation.
             standing_off = False
             if cell.penalty is not None and cell.penalty.enabled and shortcut_seconds > 0:
                 raw = cell.move_time(qa, qb)
@@ -3985,17 +3912,16 @@ def _plan_direct(cell: Cell, qa: np.ndarray, qb: np.ndarray, *, ompl: OmplBudget
             _capture(record, [qa, qb])
             return runs, opening
 
-    # RRTConnect returns the first path it finds, and which homotopy class that lands in
-    # is luck -- one run goes over the fixture, the next threads behind it.  The
+    # The joint tree returns the first path it finds, and which homotopy class that lands
+    # in is luck -- one run goes over the fixture, the next threads behind it.  The
     # optimisation pass afterwards can shorten a route and stand it off, but it cannot move
     # it to the other side of an obstacle, so whichever class arrives here is the one that
     # ships.  Sampling several solutions and keeping the best-scoring one is therefore the
     # only stage that can make that choice at all -- and since the runs are being spent
     # anyway, dealing them round the openings makes the same choice over a wider set.
-    sampler = _Sampler(cell=cell, ompl=ompl, segment_length=segment_length,
-                       check_step=check_step, zone=zone, openings=openings, gun=gun,
-                       deadline=deadline, continuous_check=continuous_check,
-                       joint=joint, log=log)
+    sampler = _Sampler(cell=cell, sampling=sampling, check_step=check_step, zone=zone,
+                       openings=openings, gun=gun, deadline=deadline, joint=joint,
+                       log=log)
     candidates = sampler.phase_one(qa, qb)
 
     tree = cartesian if (cartesian is not None and cartesian.enabled
@@ -4004,7 +3930,7 @@ def _plan_direct(cell: Cell, qa: np.ndarray, qb: np.ndarray, *, ompl: OmplBudget
         # Run whatever phase one did, and rank what it finds against phase one's own.
         #
         # The two searches do not differ in whether they succeed so much as in what they
-        # come back with.  OMPL samples joint space uniformly and returns the first route
+        # come back with.  The joint tree samples joint space and returns the first route
         # its seed leads it to, so beside a panel it usually returns the one that stands
         # well off it -- there is nothing drawing the search into the gap.  The tree
         # steers along the tool's own line with orientations drawn near the endpoints',
@@ -4052,8 +3978,8 @@ def _plan_direct(cell: Cell, qa: np.ndarray, qb: np.ndarray, *, ompl: OmplBudget
         # openings phase two would have walked are walked by the detour per leg, so
         # nothing that was on offer here has been given up -- see ``_plan_detour``.
         raise PlanningError(
-            f"freespace transit failed after {max(ompl.phase_one_runs, 0)} sampling run"
-            f"{'' if ompl.phase_one_runs == 1 else 's'}"
+            f"freespace transit failed after {max(sampling.phase_one_runs, 0)} sampling run"
+            f"{'' if sampling.phase_one_runs == 1 else 's'}"
             + (" and the cartesian tree" if tree is not None else "")
             + (f": {sampler.message}" if sampler.message else ""))
 
@@ -4083,13 +4009,18 @@ def _cartesian_route(cell: Cell, qa: np.ndarray, qb: np.ndarray, budget: "Cartes
                      *, seconds: float, seed: int, opening: float | None,
                      check_step: float, label: str, log,
                      zone: "LinearZone | None" = None,
-                     gun: "GunPreference | None" = None) -> _Solution | None:
+                     gun: "GunPreference | None" = None,
+                     samples: int = 0, spent: list | None = None) -> _Solution | None:
     """One Cartesian search at one gun opening, scored as phase one scores its own.
 
     The gun is not a detail of the check here but part of the shape being steered around:
     a tip 150 mm open sweeps a corridor a tip closed never enters, and the tree's every
     edge is a straight move of that tool.  So a search that failed says something about
     the opening it ran at and nothing about any other.
+
+    ``samples`` above zero is how many samples the search may draw, in place of the
+    tree's own ``max_iters``.  A search that fails appends to ``spent`` how many it drew,
+    at least one, so a caller counting an opening's samples always moves on.
     """
     from .cartesian import plan_cartesian    # deferred: cartesian.py reads this module
     t0 = time.time()
@@ -4098,8 +4029,12 @@ def _cartesian_route(cell: Cell, qa: np.ndarray, qb: np.ndarray, budget: "Cartes
         try:
             route = plan_cartesian(cell, qa, qb, max_step=check_step, log=log,
                                    label=f"{label}{_gun_note(opening)}",
-                                   budget=replace(budget, seconds=seconds, seed=seed))
+                                   budget=replace(budget, seconds=seconds, seed=seed,
+                                                  max_iters=(samples if samples > 0
+                                                             else budget.max_iters)))
         except PlanningError as exc:
+            if spent is not None:
+                spent.append(max(1, int(getattr(exc, "samples", 0))))
             log(f"      {exc} ({label}{_gun_note(opening)}, {time.time() - t0:.1f}s)")
             return None
         cost, plain = _path_cost(cell, route, check_step, zone=zone,
@@ -4174,7 +4109,8 @@ def _cartesian_solutions(cell: Cell, qa: np.ndarray, qb: np.ndarray,
     """Cartesian-tree routes for one transit, each scored as phase one scores its own.
 
     **The budgets are per gun opening.**  Each opening in turn is searched from
-    successive seeds until one solves or ``budget.seconds`` has passed, at which point that
+    successive seeds until one solves or ``budget.samples`` samples have been drawn over
+    all of them (``budget.seconds`` has passed, where ``samples`` is 0), at which point that
     opening is abandoned; once it has solved, further searches run until
     ``budget.process_seconds`` has passed *since that first route*.
     ``budget.gun_openings`` openings are attempted, taken in order from the same rotation
@@ -4219,7 +4155,8 @@ def _cartesian_solutions(cell: Cell, qa: np.ndarray, qb: np.ndarray,
     openings = rotation[:wanted]
     threads = parallel.threads(len(openings), workers)
     log(f"      cartesian tree: {_openings_note(openings)}, up to "
-        f"{budget.seconds:g}s on {'each' if wanted > 1 else 'it'} to find a route in "
+        + (f"{budget.samples} samples" if budget.samples > 0 else f"{budget.seconds:g}s")
+        + f" on {'each' if wanted > 1 else 'it'} to find a route in "
         f"linear space and {budget.process_seconds:g}s more on better ones"
         + (f", {threads} openings at once" if threads > 1 else ""))
     # Primed here, where it is paid once, rather than inside an attempt, where every
@@ -4240,9 +4177,19 @@ def _cartesian_solutions(cell: Cell, qa: np.ndarray, qb: np.ndarray,
             solved: float | None = None
             seeds = 0
             wide: tuple | None = None
+            spent: list[int] = []       # samples each failed seed drew, before a route
             while True:
-                left = deadline.clamp((began + budget.seconds if solved is None else
-                                       solved + budget.process_seconds) - time.time())
+                if solved is None and budget.samples > 0:
+                    # Abandoned on samples drawn over every seed, not on the clock, so
+                    # only the segment's clock bounds the searches until then.
+                    samples = budget.samples - sum(spent)
+                    if samples <= 0:
+                        break
+                    left = deadline.clamp(float("inf"))
+                else:
+                    samples = 0
+                    left = deadline.clamp((began + budget.seconds if solved is None else
+                                           solved + budget.process_seconds) - time.time())
                 if left <= 0.0:
                     # Whether this was the opening's clock or the segment's, there is
                     # nothing more to do at this opening.  Which of the two it was is
@@ -4273,7 +4220,7 @@ def _cartesian_solutions(cell: Cell, qa: np.ndarray, qb: np.ndarray,
                     check_step=check_step,
                     label=f"cartesian tree opening {index + 1} run {seeds}"
                           + (" (wide box)" if use is not budget else ""),
-                    log=log)
+                    log=log, samples=samples, spent=spent)
                 if got is not None:
                     found.append(got)
                     if solved is None:
@@ -4343,8 +4290,8 @@ def _recut_outside_band(cell: Cell, route: list[np.ndarray], *, zone: LinearZone
     directly, and the tree cannot produce that move because the tool would not travel in a
     straight line while it was made.
 
-    So each stretch that reads far is handed back to the sampling planner -- phase one,
-    and phase two where that finds nothing (``_Sampler.solve``).  The two ends of the
+    So each stretch that reads far is handed to the joint tree -- phase one, and phase
+    two where that finds nothing (``_Sampler.solve``).  The two ends of the
     stretch become waypoints of the finished route; every state between them is dropped,
     whatever profile it would have flown under, because a linear move outside the band is
     precisely what this is here to be rid of.
@@ -4521,26 +4468,87 @@ def _refine_runs(cell: Cell, runs: list[Run], *, zone: "LinearZone | None",
     its own opening in force.  The split is redone rather than
     preserved, since the passes move the waypoints and a move's profile follows its ends.
     """
-    pts = _flatten(runs)
+    pieces, chosen = _refine_chain(
+        cell, [runs], zone=zone, shortcut_seconds=shortcut_seconds,
+        polish_seconds=polish_seconds, check_step=check_step, relocate=relocate,
+        opening=opening, stand_off=stand_off, gun=gun, deadline=deadline, seed=seed,
+        log=log)
+    return pieces[0], chosen
+
+
+def _refine_chain(cell: Cell, pieces: list[list[Run]], *, zone: "LinearZone | None",
+                  shortcut_seconds: float, polish_seconds: float, check_step: float,
+                  relocate: "Relocation | None" = None,
+                  opening: float | None = None, stand_off: "StandOff | None" = None,
+                  gun: "GunPreference | None" = None,
+                  deadline: "Deadline | None" = None, seed: int = 0,
+                  names: list[str] | None = None,
+                  holds: list | None = None,
+                  log=print) -> tuple[list[list[Run]], float | None]:
+    """Refine consecutive legs as one route, and cut it back into legs where they met.
+
+    Each piece is a leg as the search left it, and each ends where the next begins: at a
+    flexible via, which is what lets them be one route here (see
+    ``toolpath._refine_pending``).  The joins are kept through every pass -- ``polish`` may
+    relocate one and the stand-off may back it off with the rest, but nothing deletes it --
+    and the refined route is cut at wherever each ended up, so every piece still runs from
+    one locator to the next and the segments either side still meet.  One piece is a leg
+    refined on its own, which is all ``_refine_runs`` is.
+
+    All of it is refined at one opening, so every piece has to be flown at the same one;
+    a join where the gun changes is a fixed point, and the caller's to leave unjoined.
+
+    ``names`` labels the joins, for the stage trace.
+
+    ``holds`` is one entry per join, ``None`` or a test a state at that join must pass:
+    a flexible via taught a configuration may move, but only within it.  ``polish`` and
+    ``clear_stop_band`` refuse a move of the join that fails it, and the refined route is
+    checked here too, so a pass that moved one some other way fails the attempt and the
+    route it had stands.
+    """
+    pts = _flatten(pieces[0])
+    keep: list[int] = []
+    for piece in pieces[1:]:
+        keep.append(len(pts) - 1)
+        pts.extend(_flatten(piece)[1:])
     if len(pts) < 2:
-        return runs, opening
+        return pieces, opening
     model = MotionModel(cell, max_step=check_step, zone=zone)
-    stagetrace.route("refining a leg planned earlier without a budget")
+    stagetrace.route("refining a leg planned earlier without a budget" if not keep else
+                     f"refining {len(pieces)} legs planned earlier without a budget, as "
+                     f"one route through flexible "
+                     f"{'via' if len(keep) == 1 else 'vias'} "
+                     + ", ".join(names or [str(k) for k in keep]))
     stagetrace.note(_trace_zone(zone))
     stagetrace.stage("input", model, pts)
     refined, chosen = _refine(model, pts, shortcut_seconds=shortcut_seconds,
                               polish_seconds=polish_seconds, relocate=relocate,
                               opening=opening, stand_off=stand_off, gun=gun,
                               check_step=check_step, deadline=deadline, seed=seed,
-                              log=log)
+                              keep=keep, holds=holds, log=log)
+    for i, k in enumerate(keep):
+        test = holds[i] if holds and i < len(holds) else None
+        if test is not None and not test(refined[k]):
+            label = names[i] if names and i < len(names) else f"join {i + 1}"
+            raise PlanningError(f"the refinement moved flexible via '{label}' out of its "
+                                f"taught configuration")
     if not _same_opening(chosen, opening):
         # The stand-off moved the gun and left it there; the split and the verification
         # have to read the leg at the opening it will be flown at, not the one it was
         # planned at.  See ``_refine``.
         model = MotionModel(cell, max_step=check_step, zone=zone)
-    runs = _split_runs(model, refined)
-    _traced_verify(model, runs, "refined leg", log=log)
-    return runs, chosen
+    cuts = [0, *keep, len(refined) - 1]
+    if any(b <= a for a, b in zip(cuts, cuts[1:])):
+        # Every pass is meant to keep these in order and apart; a route that has lost one
+        # cannot be cut back into its legs, and is refused like any that fails its checks.
+        raise PlanningError(f"refined route lost track of its flexible vias "
+                            f"(cut at {cuts[1:-1]} of {len(refined)} points)")
+    out = []
+    for a, b in zip(cuts, cuts[1:]):
+        runs = _split_runs(model, refined[a:b + 1])
+        _traced_verify(model, runs, "refined leg", log=log)
+        out.append(runs)
+    return out, chosen
 
 
 def _report_work(cell: Cell, before: dict[str, int], elapsed: float, log) -> None:
@@ -4600,8 +4608,8 @@ def _finish(cell: Cell, path: list[np.ndarray], *, zone: "LinearZone | None",
             log=print) -> tuple[list[Run], float | None]:
     """Densify a freshly planned route, optimise it, then split it by motion type.
 
-    The route arrives as the handful of states the sampling planner happened to stop at,
-    so it is filled in first: every pass below wants the route, not the tree's nodes, and
+    The route can arrive as a handful of states -- a straight move is two -- so it is
+    filled in first: every pass below wants the route, not the tree's nodes, and
     a shortcut pass given four points has almost nothing to work with.
 
     Optimisation runs before the split, not after.  The passes are profile aware -- a move
@@ -4630,10 +4638,11 @@ def _finish(cell: Cell, path: list[np.ndarray], *, zone: "LinearZone | None",
     # sampled and the profile-aware fill is the only fill.
     model = MotionModel(cell, max_step=check_step, zone=zone)
     dense, anchors = _densify_marked(cell, path, check_step, model=model)
-    stagetrace.route(f"planned route, refinement budgets shortcut {shortcut_seconds:g} s, "
-                     f"polish {polish_seconds:g} s"
-                     + ("" if shortcut_seconds > 0 or polish_seconds > 0 else
-                        " (unrefined for now: may be refined again later or discarded)"))
+    refining = shortcut_seconds > 0 or polish_seconds > 0
+    stagetrace.route("planned route, refinement budgets "
+                     + ((relocate or Relocation()).limits_note(shortcut_seconds, polish_seconds)
+                        if refining else
+                        "none (unrefined for now: may be refined again later or discarded)"))
     stagetrace.note(_trace_zone(zone))
     stagetrace.stage("solver", model, path, sources=range(len(path)))
     stagetrace.stage("densify", model, dense, sources=anchors)
@@ -4689,11 +4698,9 @@ def _verify_runs(model: "MotionModel", runs: list[Run], where: str, log=None) ->
     nothing happened to replace therefore leaves here carrying only the guarantee the
     route arrived with.
 
-    That guarantee is weaker than this module's.  A sampling planner validates a uniform
-    joint-space grid at ``--segment-length-rad``; ``segment_collides`` lays down the same
-    kind of grid and then bisects it again wherever the tool travels further than
-    ``--check-step-mm``, which where the arm is long is several times finer.  So a route
-    can be valid to the planner and blocked here.
+    That guarantee is about the path the search took, which is not always the path the
+    move will fly: a joint chord with both ends in the band ships linear, along the tool's
+    line rather than the chord that was checked.
 
     Both profiles are swept, each along the path it will really take: the Cartesian line
     for ``LIN``, the joint chord for ``PTP``.  Sweeping only the linear runs, as this once
@@ -4730,8 +4737,7 @@ def _joint_fault(model: "MotionModel", a: np.ndarray, b: np.ndarray) -> str:
     ``segment_collides`` is two tests at once: a uniform grid at ``--check-step-deg``, and
     a bisection of that grid wherever the tool moves further than ``--check-step-mm``
     between samples.  A move can pass the first and fail the second, and that is exactly
-    the move a sampling planner hands over believing it valid -- OMPL checks a uniform
-    joint-space grid and nothing else.
+    the move a check on the joint grid alone would pass.
 
     Saying which of the two tripped separates a route that was never clear from one this
     module is merely the first to look at closely enough, and those want different fixes.
@@ -4744,7 +4750,7 @@ def _joint_fault(model: "MotionModel", a: np.ndarray, b: np.ndarray) -> str:
     if _grid_blocked(cell, a, b, model.max_step):
         return f"{head}; blocked on the joint grid alone, so the route was never clear"
     return (f"{head}; clear on the joint grid alone -- only the tool-space subdivision "
-            f"sees it, and that is finer than the sampling planner ever checked")
+            f"sees it, and that is finer than the joint grid alone checks")
 
 
 def _grid_blocked(cell: Cell, a: np.ndarray, b: np.ndarray, max_step: float) -> bool:

@@ -121,36 +121,6 @@ def build_parser() -> argparse.ArgumentParser:
                         "number decides how far the tool may travel between samples "
                         "whichever profile is in force. 0 turns this off, which drops "
                         "both back to --check-step-deg alone (default: %(default)g)")
-    #COLLISION CHECK RESOLUTION
-    p.add_argument("--ompl-continuous-check", type=boolean, nargs="?", const=True,
-                   default=False, metavar="BOOL",
-                   help="sweep each OMPL sub-step instead of sampling it "
-                        "(LVS_CONTINUOUS rather than DISCRETE). The sampled check "
-                        "is spaced by --segment-length-rad, a joint-space figure, "
-                        "so how far it carries the tool depends on which joint "
-                        "moved -- measured at the start pose, 0.025 rad carries it "
-                        "39-52 mm on the arm joints against 18-26 mm at the "
-                        "wrist -- "
-                        "and a move that steps over a fixture on an arm joint is "
-                        "then refused by this program's own finer check. A sweep "
-                        "leaves no gap to step over, at a higher cost per test. Off "
-                        "by default, and measured: swept at 0.05 rad it solved 11 of "
-                        "20 transits where the sampled check solved 20 of 20, so it "
-                        "does buy fewer solutions found for fewer refused, and on "
-                        "these cells that trade is a bad one (default: %(default)s)")
-    p.add_argument("--segment-length-rad", type=float, default=0.025, metavar="RAD",
-                   help="collision checking resolution inside the sampling planner, as "
-                        "OMPL's longest_valid_segment_length. Coarser is quicker per "
-                        "solve and likelier to return a route this program's own check "
-                        "then refuses for having stepped over something. Measured over 80 "
-                        "solves on 10 real transits, 0.025 against the 0.01 this used to "
-                        "be: a median 42%% off the solve, route quality unchanged, and one "
-                        "transit solved that 0.01 could not crack in 30 s. What rises with "
-                        "it is the tool gap one sub-step can hide -- about 21 mm at 0.01, "
-                        "52 mm at 0.025, 104 mm at 0.05 -- so the safe value is "
-                        "bounded by "
-                        "the thinnest obstacle the gun must clear and is a property of the "
-                        "cell, not of any time budget (default: %(default)g)")
 #endregion
     #region ###PATHFINDING###
     #WHEN TO GIVE UP ON ONE SEGMENT
@@ -202,10 +172,10 @@ def build_parser() -> argparse.ArgumentParser:
                         "behaviour (default: %(default)g)")
     #PHASE ONE: CHOOSE BETWEEN ROUTES
     p.add_argument("--phase-one-runs", type=int, default=20, metavar="N",
-                   help="sampling-planner runs made per transit in phase one. Every one "
+                   help="joint tree runs made per transit in phase one. Every one "
                         "is spent whether or not earlier runs succeeded, and the "
                         "lowest-penalty solution of the set is the one that ships. The "
-                        "planner returns whichever route it stumbles on first, and no "
+                        "tree returns whichever route it stumbles on first, and no "
                         "later pass can move a route to the other side of an obstacle, so "
                         "this is the only stage that can choose between them "
                         "(default: %(default)g)")
@@ -214,10 +184,22 @@ def build_parser() -> argparse.ArgumentParser:
                    metavar="SECONDS",
                    help="how long one phase-one run may search before giving up. Every "
                         "run costs this long in the worst case, so it multiplies with "
-                        "--phase-one-runs (default: %(default)g)")
+                        "--phase-one-runs. Bounds a run only under --phase-one-samples 0 "
+                        "(default: %(default)g)")
+    #PHASE ONE RUN LENGTH IN SAMPLES, FOR THE JOINT TREE
+    p.add_argument("--phase-one-samples", type=int, default=180, metavar="N",
+                   help="how many samples one phase-one run of the joint tree draws before "
+                        "giving up, in place of --phase-one-solve-seconds, so a run given "
+                        "up has made the same attempt on any machine and under any load; "
+                        "only --segment-minutes bounds its time. The default is the "
+                        "median rate measured on 2026-11-30 (5.9 samples a second) times "
+                        "the 30 s it replaces, so a median run costs about what it did, "
+                        "but one segment's samples can cost several times another's. "
+                        "0 times runs by --phase-one-solve-seconds instead "
+                        "(default: %(default)s)")
     #PHASE TWO: FIND ANY ROUTE AT ALL, WHERE A GAP STILL HAS TO BE JOINED
-    p.add_argument("--phase-two-max-runs", type=int, default=2, metavar="N",
-                   help="most sampling-planner runs allowed in phase two, which stops at "
+    p.add_argument("--phase-two-max-runs", type=int, default=10, metavar="N",
+                   help="most joint tree runs allowed in phase two, which stops at "
                         "the first solution rather than sampling for a better one. Phase "
                         "two is no longer a stage of a transit: a transit that defeats "
                         "the straight move, phase one and the Cartesian tree is retried "
@@ -233,7 +215,15 @@ def build_parser() -> argparse.ArgumentParser:
                         "--phase-one-solve-seconds: where this is reached, restarting the "
                         "tree is usually the problem, so a longer single search helps "
                         "where another short one does not. See --phase-two-max-runs for "
-                        "what still reaches it (default: %(default)g)")
+                        "what still reaches it. Bounds a run only under "
+                        "--phase-two-samples 0 (default: %(default)g)")
+    #PHASE TWO RUN LENGTH IN SAMPLES, FOR THE JOINT TREE
+    p.add_argument("--phase-two-samples", type=int, default=1400, metavar="N",
+                   help="how many samples one phase-two run of the joint tree draws before "
+                        "giving up, in place of --phase-two-solve-seconds; also what a "
+                        "detour's traverse leg gets per run. The 240 s it replaces at the "
+                        "same median rate as --phase-one-samples. 0 times runs by "
+                        "--phase-two-solve-seconds instead (default: %(default)s)")
     #CARTESIAN TREE: WHEN ONE GUN OPENING IS ABANDONED
     p.add_argument("--cartesian-solve-seconds", "--cartesian-seconds", type=float,
                    default=120.0, metavar="SECONDS", dest="cartesian_solve_seconds",
@@ -256,7 +246,22 @@ def build_parser() -> argparse.ArgumentParser:
                         "route, so it searches strictly less than phase two does -- but "
                         "it concentrates the search into the corridor beside the panel, "
                         "which is where uniform joint sampling spends everything and "
-                        "finds nothing. 0 turns the tree off (default: %(default)g)")
+                        "finds nothing. Under --cartesian-solve-samples, which is the "
+                        "default, that limit and not this one abandons an opening, though "
+                        "this still has to be above 0 for the tree to run. 0 turns the "
+                        "tree off (default: %(default)g)")
+    #CARTESIAN TREE: WHEN ONE GUN OPENING IS ABANDONED, IN SAMPLES
+    p.add_argument("--cartesian-solve-samples", type=int, default=70, metavar="N",
+                   help="how many samples the Cartesian tree draws at one gun opening, over "
+                        "every seed it restarts from, before giving that opening up as "
+                        "having no route -- in place of --cartesian-solve-seconds, so an "
+                        "opening given up has had the same attempt on any machine and "
+                        "under any load; only --segment-minutes bounds its time. The "
+                        "search after an opening's first route is still timed, by "
+                        "--cartesian-process-seconds. The default is the median rate "
+                        "measured on 2026-11-30 (0.56 samples a second) times the 120 s it "
+                        "replaces. 0 abandons openings by --cartesian-solve-seconds "
+                        "instead (default: %(default)s)")
     #CARTESIAN TREE: HOW LONG ONE OPENING IS WORKED ONCE IT HAS A ROUTE
     p.add_argument("--cartesian-process-seconds", type=float, default=40.0,
                    metavar="SECONDS",
@@ -324,11 +329,44 @@ def build_parser() -> argparse.ArgumentParser:
                         "to the panel at a weld is square to it most of the way in, and "
                         "sampling orientations freely would spend nearly the whole budget "
                         "on ones no route uses (default: %(default)g)")
-    #GIVE THE OUT-OF-BAND PART OF A CARTESIAN ROUTE BACK TO OMPL
+    #CARTESIAN TREE: SHORTEN THE FIRST STATION OF AN EXTEND THAT CANNOT TAKE ONE
+    p.add_argument("--cartesian-min-step-mm", type=float, default=0.875, metavar="MM",
+                   help="when the first station of a Cartesian tree extend fails -- no "
+                        "inverse kinematics, a branch flip or a collision -- retry the "
+                        "same tool line at half that station, then a quarter, travel and "
+                        "turn together, until its travel is at most this (and its turn "
+                        "the same fraction of --check-step-deg), and keep the first that "
+                        "passes as the node. A station is up to --check-step-mm of "
+                        "travel, the smallest move the tree can make, so in a tight "
+                        "pocket an extend can fail having kept nothing. Only the one "
+                        "short station is taken. The default is three halvings of the "
+                        "default --check-step-mm. Has no effect under --check-step-mm 0. "
+                        "The log line says how many nodes each tree owes to it. 0 is off "
+                        "(default: %(default)g)")
+    #CARTESIAN TREE: GROW A SAMPLE FROM ANOTHER NODE WHEN THE NEAREST CANNOT MOVE
+    p.add_argument("--cartesian-candidates", type=int, default=3, metavar="N",
+                   help="how many nodes of the Cartesian tree one sample may be grown "
+                        "from. The nearest node goes first, as it always has; when it "
+                        "moves less than one full station -- nothing, or only a shortened "
+                        "one -- the next is taken from the nodes near the sample, at least "
+                        "--cartesian-candidate-spacing-mm from every node already tried, "
+                        "ranked by distance over how far that node's extends have got. A "
+                        "node wrapped round a panel is usually the nearest and rarely the "
+                        "one that can move. The connect does the same with its target when "
+                        "a step keeps nothing. Draws no random numbers, so a seed replays "
+                        "the same samples. 1 is the nearest node alone "
+                        "(default: %(default)s)")
+    p.add_argument("--cartesian-candidate-spacing-mm", type=float, default=40.0,
+                   metavar="MM",
+                   help="how far apart in the Cartesian tree's metric -- tool travel plus "
+                        "turn at the orientation weight -- the nodes one sample is grown "
+                        "from must be. Nodes close together tend to be boxed in the same "
+                        "way (default: %(default)g)")
+    #GIVE THE OUT-OF-BAND PART OF A CARTESIAN ROUTE TO THE JOINT TREE
     p.add_argument("--cartesian-recut", type=boolean, nargs="?", const=True, default=True,
                    metavar="BOOL",
                    help="cut a Cartesian-tree route where it leaves the --near-panel-mm "
-                        "band and re-plan what lies outside it with the sampling planner, "
+                        "band and re-plan what lies outside it with the joint tree, "
                         "under the regular phase one and phase two. The tree has to reach "
                         "the far endpoint, so it returns straight tool moves over the "
                         "whole transit, including the long withdrawal between two nearby "
@@ -338,27 +376,8 @@ def build_parser() -> argparse.ArgumentParser:
                         "state between them is dropped, linear or not; the near-panel "
                         "stretches keep the states the tree validated. A stretch whose "
                         "straight joint move is already clear takes that move and spends "
-                        "no runs; one the planner cannot join keeps its Cartesian states, "
+                        "no runs; one the joint tree cannot join keeps its Cartesian states, "
                         "so this can only cost time, never a route (default: %(default)s)")
-    #PLAN THE SAMPLING PLANNER'S SLOT WITH OUR OWN JOINT-SPACE TREE INSTEAD OF OMPL
-    p.add_argument("--joint-tree", type=boolean, nargs="?", const=True, default=True,
-                   metavar="BOOL",
-                   help="run every sampling-planner search with weldpath.jointtree "
-                        "instead of OMPL -- phase one, phase two and the gap joins inside "
-                        "--cartesian-recut. It is the same question over the same state "
-                        "space, so it replaces that planner rather than joining the "
-                        "candidate set, and the Cartesian tree is untouched and still "
-                        "ranked against whatever this returns. --phase-one-runs and "
-                        "--phase-one-solve-seconds still bound it. Two differences are "
-                        "worth knowing before reading a log: every edge is checked by this "
-                        "cell's own --check-step-deg grid with the tool-space bisection "
-                        "under it, so a route from here cannot be refused as 'not clear "
-                        "under this cell's own check' the way 47 of 1017 OMPL runs over "
-                        "nine studies were; and it is far slower per sample, measured at "
-                        "about 183 ms against OMPL's C++ state validator, so on six real "
-                        "Path 4 legs at 15 s each it solved 2 of 12 attempts against "
-                        "OMPL's 3. It is here to be measured, not because it is better "
-                        "(default: %(default)s)")
     #HOW MANY TIMES EACH SEGMENT IS REFINED
     p.add_argument("--refine-attempts", type=int, default=1, metavar="N",
                    help="how many times each segment's shortcut and polish are run, the "
@@ -388,10 +407,8 @@ def build_parser() -> argparse.ArgumentParser:
                         "Reaches the Cartesian tree (a thread per gun opening), the joint "
                         "tree's phase one (a thread per run) and the refinement, which is "
                         "deferred until every segment has been searched and then run a "
-                        "segment, or one --refine-attempts attempt, per thread. OMPL is "
-                        "left sequential because its runs move the environment every "
-                        "worker shares. 1 runs everything inline, exactly as before this "
-                        "existed "
+                        "segment, or one --refine-attempts attempt, per thread. 1 runs "
+                        "everything inline, exactly as before this existed "
                         "(default: %(default)s)")
     #JOINT TREE: HOW FAR ONE EXTEND REACHES
     p.add_argument("--joint-tree-extend-rad", type=float, default=0.5, metavar="RAD",
@@ -405,8 +422,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--joint-tree-margin-rad", type=float, default=0.0, metavar="RAD",
                    help="confine the joint tree's samples to the box the transit's two "
                         "endpoints span, inflated by this much and intersected with the "
-                        "joint limits. 0 samples the whole of the limits, which is what "
-                        "OMPL does and so is the default for comparing against it. Worth "
+                        "joint limits. 0 samples the whole of the limits. Worth "
                         "raising above 0: uniform sampling over the limits puts most "
                         "samples in open air, and that is where being in Python rather "
                         "than C++ costs most -- about 10x a state against 1.04x for a "
@@ -414,6 +430,62 @@ def build_parser() -> argparse.ArgumentParser:
                         "search where the handicap is smallest. Like "
                         "--cartesian-margin-mm it is a hard wall on where the arm may be "
                         "put, not a preference (default: %(default)g)")
+    #JOINT TREE: HOW MUCH EXTRA JOINT 2 MOTION EACH EXTEND CARRIES
+    p.add_argument("--joint-tree-j2-bias", type=float, default=2.0, metavar="X",
+                   help="multiply joint 2's share of every joint tree extend towards a "
+                        "random sample by this. The sample and its nearest node are "
+                        "unchanged and the extend is no longer -- the other joints keep "
+                        "their deltas -- so it reapportions an extend rather than "
+                        "lengthening it. Samples aimed at the far tree and every connect "
+                        "are left alone. Joint 2's range is narrow, so 2 gives about 1.5x "
+                        "its motion, not 2x; and in open space at Path 1's start pose it "
+                        "did not widen how far from the robot the tree's nodes sit, which "
+                        "joint 3 sets far more than joint 2. 1 is the unbiased search "
+                        "(default: %(default)g)")
+    #JOINT TREE: SHARE OF SAMPLES DRAWN BY DIRECTION RATHER THAN POSITION
+    p.add_argument("--joint-tree-direction-share", type=float, default=0.5, metavar="X",
+                   help="share of the joint tree's random samples, 0 to 1, drawn as a "
+                        "direction from the growing tree's root, at a uniform distance up "
+                        "to the edge of the sampling box. The direction is uniform in tool "
+                        "travel at the root, mapped to the least joint motion that makes it "
+                        "through the Jacobian there, so near the root the tool is sent every "
+                        "way about equally. Uniformly drawn positions seen from a root near a "
+                        "joint limit mostly lie towards the middle of the ranges; these favour no "
+                        "direction, so one pointing outward is asked for far more often "
+                        "and one pointing into the large parts of the box far less. "
+                        "--joint-tree-j2-bias is not applied to them. 0 is off "
+                        "(default: %(default)g)")
+    #JOINT TREE: SHORTEN THE FIRST STATION OF AN EXTEND THAT CANNOT TAKE ONE
+    p.add_argument("--joint-tree-min-step-deg", type=float, default=0.375, metavar="DEG",
+                   help="when the first --check-step-deg station of a joint tree extend "
+                        "collides, retry the same chord at half that step, then a "
+                        "quarter, until the step is at most this, and keep the first "
+                        "that clears as the node. A station is the smallest move the tree "
+                        "can make, and near a tight goal one can carry the tool tens of "
+                        "millimetres, so an extend that fails there keeps nothing and the "
+                        "tree rooted in the pocket barely grows. Only the one short "
+                        "station is taken, so an open-air extend costs nothing extra. The "
+                        "default is three halvings of the default --check-step-deg. The "
+                        "log line says how many nodes each tree owes to it. 0 is off "
+                        "(default: %(default)g)")
+    #JOINT TREE: GROW A SAMPLE FROM ANOTHER NODE WHEN THE NEAREST CANNOT MOVE
+    p.add_argument("--joint-tree-candidates", type=int, default=3, metavar="N",
+                   help="how many nodes of the joint tree one sample may be grown from. "
+                        "The nearest node goes first, as it always has; when it moves "
+                        "less than one full station -- nothing, or only a shortened one -- "
+                        "the next is taken from the nodes near the sample, at least "
+                        "--joint-tree-candidate-spacing-rad from every node already tried, "
+                        "ranked by distance over how far that node's extends have got. A "
+                        "node wrapped round a panel is usually the nearest and rarely the "
+                        "one that can move. The connect does the same with its target when "
+                        "a step keeps nothing. Draws no random numbers, so a seed replays "
+                        "the same samples. 1 is the nearest node alone "
+                        "(default: %(default)s)")
+    p.add_argument("--joint-tree-candidate-spacing-rad", type=float, default=0.2,
+                   metavar="RAD",
+                   help="how far apart, as the largest single joint's difference, the "
+                        "nodes one joint tree sample is grown from must be. Nodes close "
+                        "together tend to be boxed in the same way (default: %(default)g)")
     #HOW MANY GUN OPENINGS A TRANSIT IS PLANNED OVER
     p.add_argument("--min-gun-openings", type=int, default=5, metavar="N",
                    help="gun openings a transit is planned over in phase one. The runs of "
@@ -519,7 +591,7 @@ def build_parser() -> argparse.ArgumentParser:
                         "same distance out (default: %(default)g)")
     #EFFORT ONCE THE PREFERRED ANSWER HAS FAILED
     p.add_argument("--fallback-runs", type=int, default=3, metavar="N",
-                   help="sampling-planner runs allowed per phase on a leg of the detour "
+                   help="joint tree runs allowed per phase on a leg of the detour "
                         "through the fallback poses. Nearly the whole worst case sits in "
                         "that tail -- legs times gun openings -- and it is where the full "
                         "budget buys least: phase one's expense buys a choice between "
@@ -533,12 +605,23 @@ def build_parser() -> argparse.ArgumentParser:
 
     #DISABLE SHORTCUT PASS
     p.add_argument("--no-shortcut", dest="shortcut", action="store_false",
-                   help="skip the shortcutting pass and emit the sampling planner's own "
-                        "route, which is typically much longer")
+                   help="skip the shortcutting pass and emit the search's own route, "
+                        "which is typically much longer")
     #SHORTCUT PASS TIME
     p.add_argument("--shortcut-seconds", type=float, default=60.0, metavar="SECONDS",
                    help="time budget for shortcutting each freespace transit; longer "
-                        "budgets keep shortening with diminishing returns (default: %(default)g)")
+                        "budgets keep shortening with diminishing returns. Bounds the pass "
+                        "only under --shortcut-attempts 0, but 0 here still turns the "
+                        "pass off (default: %(default)g)")
+    #SHORTCUT PASS LENGTH IN ATTEMPTS
+    p.add_argument("--shortcut-attempts", type=int, default=80, metavar="N",
+                   help="how many cuts the shortcutting pass tries on each transit before "
+                        "it stops, in place of --shortcut-seconds, so a route has had the "
+                        "same refinement on any machine and under any load. It still stops "
+                        "early once every span of the route has been tried. The default is "
+                        "the median rate over the study logs on 2026-11-30 (1.33 cuts a "
+                        "second) times the 60 s it replaces. 0 times the pass by "
+                        "--shortcut-seconds instead (default: %(default)s)")
     #DISABLE THE TOOL STAND-OFF TRIALS
     p.add_argument("--no-tip-standoff", dest="tip_standoff", action="store_false",
                    help="skip the pass that tries the finished route again with the gun "
@@ -559,8 +642,18 @@ def build_parser() -> argparse.ArgumentParser:
                         "waypoints, which removes and relocates them under the full "
                         "stop-to-stop time the robot really pays for each one. The "
                         "earlier passes work on a densified path where a waypoint is a "
-                        "sampling artefact rather than a stop; this one does not "
-                        "(default: %(default)g)")
+                        "sampling artefact rather than a stop; this one does not. Bounds "
+                        "the pass only under --polish-attempts 0, but 0 here still turns "
+                        "the pass off (default: %(default)g)")
+    #POLISH PASS LENGTH IN ATTEMPTS
+    p.add_argument("--polish-attempts", type=int, default=130, metavar="N",
+                   help="how many relocations the polish pass draws on each transit before "
+                        "it stops, in place of --polish-seconds, so a route has had the "
+                        "same refinement on any machine and under any load. "
+                        "--polish-min-attempts still holds where it is the larger. The "
+                        "default is the median rate over the study logs on 2026-11-30 "
+                        "(0.54 relocations a second) times the 240 s it replaces. 0 times "
+                        "the pass by --polish-seconds instead (default: %(default)s)")
     #POLISH PASS MINIMUM ATTEMPTS
     p.add_argument("--polish-min-attempts", type=int, default=20, metavar="N",
                    help="fewest relocation attempts the polish pass must make on a "
@@ -1151,7 +1244,7 @@ def build_parser() -> argparse.ArgumentParser:
     #WRITE THE PRE-OPTIMISATION PATH TOO
     p.add_argument("--unrefined-output", action="store_true",
                    help="also write waypoints-unrefined.json, holding each transit as the "
-                        "sampling planner returned it, before shortcutting and waypoint "
+                        "search returned it, before shortcutting and waypoint "
                         "reduction. Same schema as waypoints.json, for comparing what the "
                         "optimisation passes actually changed (default: off)")
     #ASK WHAT OCCUPIES A PARTICULAR POINT
@@ -1178,9 +1271,8 @@ def build_parser() -> argparse.ArgumentParser:
                         "itself, shared -- and the page opens on a double click with no "
                         "server and nothing to install. Written whatever the segment "
                         "failed on: where no tree was built -- a locator that never "
-                        "placed, the clock out before a search began, or OMPL in the "
-                        "sampling slot with no band in force -- what lands there is the "
-                        "cell, the "
+                        "placed, or the clock out before a search began -- what lands "
+                        "there is the cell, the "
                         "straight chord between the endpoints and the reason "
                         "(default: %(default)s)")
     p.add_argument("--treeview-all", type=boolean, nargs="?", const=True, default=False,
@@ -1194,7 +1286,7 @@ def build_parser() -> argparse.ArgumentParser:
                         "the shortcut and polish, which run later and are not in it. "
                         "Turns the view on even under --treeview false "
                         "(default: %(default)s)")
-    p.add_argument("--treeview-searches", type=int, default=None, metavar="N",
+    p.add_argument("--treeview-searches", type=int, default=0, metavar="N",
                    help="how many of a segment's tree searches the view keeps. "
                         "A segment runs a tree many times -- successive "
                         "seeds, one per gun opening, again in phase two, again per half "
@@ -1207,11 +1299,10 @@ def build_parser() -> argparse.ArgumentParser:
                         "the smallest kept search makes way for a bigger one, so what is "
                         "lost is the searches that died early -- raise it to see those. "
                         "No kind of search is lost whole: a segment runs the Cartesian "
-                        "tree and, under --joint-tree, the joint tree, both go in the one "
+                        "tree and the joint tree, both go in the one "
                         "file, and the limit may not evict the last pair of either, so a "
                         "search that ran is never missing from the view. "
-                        "0 keeps every search offered (default: 12, or 0 under "
-                        "--treeview-all)")
+                        "0 keeps every search offered (default: %(default)s)")
     p.add_argument("--treeview-max-poses", type=int, default=1500, metavar="N",
                    help="how many of a tree's nodes get the robot's pose baked into the "
                         "failure view. A pose is every moving link's position and "
@@ -1288,7 +1379,7 @@ def _run(args: argparse.Namespace, directory: str) -> int:
     from weldpath import profile as profile_mod
     from weldpath.cartesian import CartesianBudget
     from weldpath.jointtree import JointBudget
-    from weldpath.planning import OmplBudget, Relocation
+    from weldpath.planning import Relocation, SamplerBudget
     from weldpath.toolpath import ToolpathPlanner
 
     t0 = time.time()
@@ -1300,6 +1391,9 @@ def _run(args: argparse.Namespace, directory: str) -> int:
 
     log(f"loaded manifest: {len(man.locators)} locators, "
         f"{len(man.static_objects)} static objects, units={man.units}")
+    for shared, names in manifest_mod.duplicate_ids(man).items():
+        log(f"! locator id {shared} is given to {len(names)} locators "
+            f"({', '.join(names)}), so locator_id in the output cannot tell them apart")
 
     moved = manifest_mod.shift_weld_locators(man, args.weld_shift_mm)
     if moved:
@@ -1366,10 +1460,6 @@ def _run(args: argparse.Namespace, directory: str) -> int:
     if args.treeview_max_poses < 0:
         print("error: --treeview-max-poses cannot be negative", file=sys.stderr)
         return 2
-    if args.treeview_searches is None:
-        # Unset: asking for all of a segment's searches means all of them, where the
-        # failure view alone keeps the biggest dozen to bound what every segment holds.
-        args.treeview_searches = 0 if args.treeview_all else 12
     if args.treeview_searches < 0:
         print("error: --treeview-searches cannot be negative", file=sys.stderr)
         return 2
@@ -1492,25 +1582,36 @@ def _run(args: argparse.Namespace, directory: str) -> int:
         log("planning:")
     planner = ToolpathPlanner(
         cell, man,
-        ompl=OmplBudget(phase_one_runs=args.phase_one_runs,
-                        phase_one_seconds=args.phase_one_solve_seconds,
-                        phase_two_max_runs=args.phase_two_max_runs,
-                        phase_two_seconds=args.phase_two_solve_seconds),
+        sampling=SamplerBudget(phase_one_runs=args.phase_one_runs,
+                               phase_one_seconds=args.phase_one_solve_seconds,
+                               phase_one_samples=max(args.phase_one_samples, 0),
+                               phase_two_max_runs=args.phase_two_max_runs,
+                               phase_two_seconds=args.phase_two_solve_seconds,
+                               phase_two_samples=max(args.phase_two_samples, 0)),
         cartesian=CartesianBudget(seconds=args.cartesian_solve_seconds,
+                                  samples=max(args.cartesian_solve_samples, 0),
                                   process_seconds=args.cartesian_process_seconds,
                                   gun_openings=args.cartesian_gun_openings,
                                   extend_mm=args.cartesian_extend_mm,
                                   margin_mm=args.cartesian_margin_mm,
                                   wide_box_mm=args.cartesian_wide_box_mm,
                                   tilt_deg=args.cartesian_tilt_deg,
+                                  min_step_mm=max(args.cartesian_min_step_mm, 0.0),
+                                  candidates=max(args.cartesian_candidates, 1),
+                                  candidate_spacing_mm=max(
+                                      args.cartesian_candidate_spacing_mm, 0.0),
                                   recut=args.cartesian_recut),
-        # ``None`` when --joint-tree is false, which is what ``_Sampler`` reads to decide
-        # whether to call OMPL at all -- so the flag being off leaves that path byte for
-        # byte as it was rather than routing through a branch that happens to pick OMPL.
-        joint=(JointBudget(extend_rad=args.joint_tree_extend_rad,
-                           margin_rad=(args.joint_tree_margin_rad
-                                       if args.joint_tree_margin_rad > 0.0 else None))
-               if args.joint_tree else None),
+        joint=JointBudget(extend_rad=args.joint_tree_extend_rad,
+                          margin_rad=(args.joint_tree_margin_rad
+                                      if args.joint_tree_margin_rad > 0.0 else None),
+                          j2_bias=args.joint_tree_j2_bias,
+                          direction_share=min(max(args.joint_tree_direction_share, 0.0),
+                                              1.0),
+                          min_step_rad=math.radians(max(args.joint_tree_min_step_deg,
+                                                        0.0)),
+                          candidates=max(args.joint_tree_candidates, 1),
+                          candidate_spacing_rad=max(
+                              args.joint_tree_candidate_spacing_rad, 0.0)),
         fallback_runs=args.fallback_runs,
         segment_seconds=args.segment_minutes * 60.0,
         fallback_mm=args.fallback_distance_mm,
@@ -1530,9 +1631,9 @@ def _run(args: argparse.Namespace, directory: str) -> int:
         treeview_all=args.treeview_all,
         relocate=Relocation(min_attempts=args.polish_min_attempts,
                             min_mm=args.relocate_min_mm, max_mm=args.relocate_max_mm,
-                            exponent=args.relocate_exponent),
-        segment_length=args.segment_length_rad,
-        continuous_check=args.ompl_continuous_check,
+                            exponent=args.relocate_exponent,
+                            shortcut_attempts=max(args.shortcut_attempts, 0),
+                            polish_attempts=max(args.polish_attempts, 0)),
         check_step_deg=args.check_step_deg,
         shortcut_seconds=args.shortcut_seconds if args.shortcut else 0.0,
         polish_seconds=args.polish_seconds if args.shortcut else 0.0,
@@ -1560,7 +1661,7 @@ def _run(args: argparse.Namespace, directory: str) -> int:
     timing = output_mod.Timing(dynamics, args.linear_speed_mm_s)
     document = output_mod.build_document(cell, man, segments, timing)
 
-    for problem in output_mod.check_endpoints(document, man):
+    for problem in output_mod.check_endpoints(document, man, flexible=planner.flexible):
         print(f"warning: {problem}", file=sys.stderr)
     for problem in output_mod.check_stop_band(document, cell):
         print(f"warning: {problem}", file=sys.stderr)

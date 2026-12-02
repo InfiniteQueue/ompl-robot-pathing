@@ -55,13 +55,18 @@ meant to hold a guarantee over time, it has to be committed, as that one was.
 - A recorded search can be stepped through instead of re-run. `plan_joint` and
   `plan_cartesian` each build their generator with `np.random.default_rng(budget.seed)`.
   `plan_joint` draws the same amount from it every iteration and from nothing else, so
-  for the joint tree a seed replays a search exactly: reconstruct the draw sequence and
-  iteration *k* is the configuration the tree aimed at on its *k*th sample. Geometry
-  changes only where an extend stopped, never what it was reaching for. **Not so for
-  `plan_cartesian`:** `cartesian._steer` draws `branch_seeds` scattered IK seeds from the
-  same generator whenever an extend's continuing solve fails, so after the first such
-  failure its later samples depend on the geometry and the gun opening as well. The seed
-  is in the log line and in each solve entry of a `.treedata.js`; two joint searches
+  for the joint tree a seed replays the sample sequence exactly: reconstruct the draw
+  sequence and iteration *k*'s sample is the configuration drawn on its *k*th draw.
+  Geometry does not change the samples drawn by position. It does change which tree each
+  sample is given to (`JointBudget.balance` favours the one with fewer nodes; at 0 they
+  alternate), and so which root a `--joint-tree-direction-share` sample is drawn from;
+  and which nodes an extend grows from (`--joint-tree-candidates` tries others when the
+  nearest cannot move) and so, through `--joint-tree-j2-bias`, which is applied from
+  that node, the exact point aimed at. **Not
+  so for `plan_cartesian`:** `cartesian._steer` draws `branch_seeds` scattered IK seeds
+  from the same generator whenever an extend's continuing solve fails, so after the first
+  such failure its later samples depend on the geometry and the gun opening as well. The
+  seed is in the log line and in each solve entry of a `.treedata.js`; two joint searches
   reading the same seed asked the same question whatever their labels say.
 - Report what the run actually did. If it failed, say so with the output; if a step was
   skipped, say that.

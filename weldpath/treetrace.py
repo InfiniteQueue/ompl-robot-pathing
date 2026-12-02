@@ -23,7 +23,7 @@ are questions about the *set* of searches; the single biggest tree cannot answer
 reading them one failed run at a time is what this replaced.
 
 **Both searches are kept, Cartesian and joint.**  A segment can run the Cartesian tree on
-the direct transit and the joint tree in the sampling planner's slot, and the pair of them
+the direct transit and the joint tree in the sampling slot, and the pair of them
 is the comparison worth having: the straight tool move and the joint chord on the same
 endpoints, failing where each fails.  ``Search.kind`` says which is which, so one file
 answers that without two runs and two windows.
@@ -127,7 +127,7 @@ def offer(label: str, start_tree, goal_tree, kind: str = "cartesian",
 
     ``kind`` is ``"cartesian"`` or ``"joint"``.  Both go in the one list, because a
     segment runs both -- the Cartesian tree on the direct transit, the joint tree in the
-    sampling planner's slot -- on the same two endpoints in the same cell, and the
+    sampling slot -- on the same two endpoints in the same cell, and the
     comparison is the whole point of having kept them.
 
     **No kind that ran is ever absent from what is kept.**  The size rule on its own would

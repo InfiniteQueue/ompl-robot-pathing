@@ -25,6 +25,11 @@ walking a flat list of waypoints can see how each one is reached and where the g
 be without having to carry the enclosing phase along with it.  The phase members remain
 the authority, and the two can never disagree because the waypoint copies are taken from
 the phase.
+
+``locator_id`` is the manifest's ``id`` for the locator a waypoint stands on, and null
+on every other waypoint, or where the locator was given none.  It is how a flexible via
+the refinement moved is matched back to the via it came from.  See :func:`_standing_on`
+for which waypoints stand on a locator.
 """
 from __future__ import annotations
 
@@ -34,7 +39,7 @@ import os
 import numpy as np
 
 from .cell import STOP_BAND_JOINT, Cell
-from .manifest import Manifest
+from .manifest import Locator, Manifest
 from .profile import JointDynamics, commanded
 from .toolpath import LIN, Segment
 
@@ -96,20 +101,48 @@ def _pose_rows(cell: Cell, q: np.ndarray) -> list[list[float]]:
     return [[round(float(v), 6) for v in row] for row in cell.pose_mm(q)]
 
 
+def _standing_on(source: Locator | None, target: Locator | None, weld_phase: bool, *,
+                 first: bool, last: bool):
+    """The ``id`` of the locator a waypoint stands on, or None.
+
+    A segment's first waypoint stands on its ``from`` locator and its last on its ``to``,
+    the two segments either side of a via meeting on the same state -- and for a flexible
+    via that is wherever the refinement left it, so this is what matches a moved via back
+    to the one the study gave.  A weld is stood on by its ``weld`` phase alone, the same
+    waypoint ``is_weld`` marks: the transit arriving at a weld ends on the stand-off, a
+    ``--weld-shift-mm`` short of it, which is not the weld.  With no shift there is no
+    stand-off, and the transit ends on the weld itself.
+    """
+    def on(loc: Locator | None):
+        if loc is None:
+            return False
+        if not loc.is_weld:
+            return not weld_phase
+        return weld_phase or loc.pose_world_import is None
+
+    if first and on(source):
+        return source.id
+    if last and on(target):
+        return target.id
+    return None
+
+
 def build_document(cell: Cell, man: Manifest, segments: list[Segment],
                    timing: Timing, unrefined: bool = False) -> dict:
     """Serialise the planned motion.
 
-    ``unrefined`` writes each segment's raw phases instead -- the sampling planner's own
-    output, before shortcutting and waypoint reduction -- in the same schema, so the two
+    ``unrefined`` writes each segment's raw phases instead -- the searches' own output, before shortcutting and waypoint reduction -- in the same schema, so the two
     files can be diffed or replayed against each other.
     """
     out_segments = []
     scales = _joint_scales(cell, man)
+    by_name = {loc.name: loc for loc in man.locators}
 
     for seg in segments:
         phases = []
-        for ph in (seg.raw_phases if unrefined else seg.phases):
+        source, target = by_name.get(seg.source), by_name.get(seg.target)
+        written = seg.raw_phases if unrefined else seg.phases
+        for p, ph in enumerate(written):
             # The ``weld`` phase is the one waypoint in a segment that stands on a locator's
             # imported pose; every other copy of that locator is the stand-off the transit
             # was planned to.  Marking the phase rather than a position in the list is what
@@ -134,6 +167,10 @@ def build_document(cell: Cell, man: Manifest, segments: list[Segment],
                 }
                 for q, rows, t in zip(ph.states, poses, times)
             ]
+            for w, waypoint in enumerate(waypoints):
+                waypoint["locator_id"] = _standing_on(
+                    source, target, weld_phase, first=p == 0 and w == 0,
+                    last=p == len(written) - 1 and w == len(waypoints) - 1)
             phases.append({
                 "motion": ph.motion,
                 "contact_allowed": bool(ph.contact_allowed),
@@ -152,7 +189,8 @@ def build_document(cell: Cell, man: Manifest, segments: list[Segment],
     }
 
 
-def check_endpoints(document: dict, man: Manifest, tol_mm: float = 1.0) -> list[str]:
+def check_endpoints(document: dict, man: Manifest, tol_mm: float = 1.0,
+                    flexible: frozenset[str] | set[str] = frozenset()) -> list[str]:
     """Verify each planned segment runs between the two locators it names.
 
     The consumer relies on the end of a segment being its ``to`` locator, and the path is
@@ -171,6 +209,11 @@ def check_endpoints(document: dict, man: Manifest, tol_mm: float = 1.0) -> list[
     The waypoint's own ``is_weld`` mark says which it is.  A weld phase whose imported pose
     could not be reached keeps the stand-off, and is reported here: the program then names
     the weld somewhere other than where the study put it.
+
+    ``flexible`` names the vias the refinement was free to move, which are not checked:
+    ending somewhere other than the pose the study gave is what being flexible permits,
+    and the run log says how far each one went.  The two segments either side of one are
+    cut from one refined route at the same state, so they still meet.
     """
     planned = {loc.name: np.array(loc.pose_world, dtype=float) for loc in man.locators}
     imported = {loc.name: np.array(loc.export_pose, dtype=float) for loc in man.locators}
@@ -188,6 +231,8 @@ def check_endpoints(document: dict, man: Manifest, tol_mm: float = 1.0) -> list[
         weld = (seg["phases"][0]["waypoints"][0].get("is_weld", False),
                 seg["phases"][-1]["waypoints"][-1].get("is_weld", False))
         for (verb, locator, got), at_weld in zip(ends, weld):
+            if locator in flexible:
+                continue
             target = (imported if at_weld else planned)[locator]
             error = float(np.linalg.norm(got - target[:3, 3]))
             if error > tol_mm:
