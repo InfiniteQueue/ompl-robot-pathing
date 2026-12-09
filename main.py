@@ -431,7 +431,7 @@ def build_parser() -> argparse.ArgumentParser:
                         "--cartesian-margin-mm it is a hard wall on where the arm may be "
                         "put, not a preference (default: %(default)g)")
     #JOINT TREE: HOW MUCH EXTRA JOINT 2 MOTION EACH EXTEND CARRIES
-    p.add_argument("--joint-tree-j2-bias", type=float, default=2.0, metavar="X",
+    p.add_argument("--joint-tree-j2-bias", type=float, default=1.0, metavar="X",
                    help="multiply joint 2's share of every joint tree extend towards a "
                         "random sample by this. The sample and its nearest node are "
                         "unchanged and the extend is no longer -- the other joints keep "
