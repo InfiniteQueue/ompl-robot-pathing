@@ -1411,10 +1411,11 @@ def hull_cells(man: Manifest, hull_cell: float,
     """Link name -> the cell size to refine its shells at, in manifest units.
 
     Refinement is worth paying for where the geometry is concave *at the point of closest
-    approach*: the panels the gun reaches into, and the tooling around them.  It is wasted
-    on the arm, which never comes near anything, and on the gun, which is convex where it
-    matters -- and since refinement runs after ``--max-shells``, spending it on a large
-    part is what takes a 1136-shell fixture to 45222 and slows every later check.
+    approach*: the panels the gun reaches into, and the tooling around them.  The arm is
+    cut coarsely, at ``--robot-cell-mm``, because its castings are hollow and one hull per
+    shell can claim tens of millimetres it does not occupy -- enough to refuse a waypoint
+    the raw arm clears.  Since refinement runs after ``--max-shells``, spending it on a
+    large part is what takes a 1136-shell fixture to 45222 and slows every later check.
     """
     chosen = per_category or {}
     return {name: float(chosen.get(category) if chosen.get(category) is not None
@@ -1535,8 +1536,8 @@ def refinement_focus(man: Manifest, weld_proximity: float, tcp_proximity: float,
       to the body, so a radius around the captured TCP has to be generous enough to cover
       the opening range as well as the approach.
 
-    The arm is deliberately absent.  It has no fixed feature to focus on, and it is the one
-    category that never comes close to anything.
+    The arm is deliberately absent.  It has no fixed feature to focus on, so its cell, where
+    it has one, applies to the whole link.
     """
     out: dict[str, tuple[np.ndarray, float]] = {}
     if weld_proximity > 0.0:
@@ -1590,9 +1591,17 @@ def _resolve_collision_meshes(man: Manifest, log, min_extent: float, max_shells:
                 f"at a weld")
         if tcp_proximity > 0.0:
             log(f"  the gun refined within {tcp_proximity:g} mm of the tool centre point")
+        # Only the links with a focus have an "elsewhere"; a link without one -- the arm --
+        # is cut at its own cell throughout, and saying "one hull" for it would be false.
         log("  elsewhere: " + ", ".join(
             f"{category} {size:g} mm" if size > 0 else f"{category} one hull"
-            for category, size in per_category(far_cells)))
+            for category, size in per_category(
+                {k: v for k, v in far_cells.items() if k in focus})))
+        throughout = {k: v for k, v in hull_cells(man, hull_cell, hull_per_category).items()
+                      if k not in focus and v > 0}
+        if throughout:
+            log("  throughout, with no focus: " + ", ".join(
+                f"{category} {size:g} mm" for category, size in per_category(throughout)))
     if hull_cell > 0.0:
         log(f"  cells claim triangles {overlap:g} of a cell past their own bounds, so a "
             f"cell's hull spans about {1.0 + 2.0 * overlap:.2f}x the cell")

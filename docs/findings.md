@@ -1372,3 +1372,45 @@ the way, so the joint values in between are whatever that line demands.
   stand-off trials come after the route has been reduced, so they are not re-deciding cuts
   that are already settled, and before polish, so polish judges the route as it will be
   flown rather than one the gun has since moved out from under.
+
+## Arm hull cell: `--robot-cell-mm` 0 -> 200 (2026-12-09, Path 3)
+
+Path 3's 1Q18/1Q20/1Q14 study (written 2026-12-08) refused 1Q20 at 130 mm:
+`robot_link4` against `5107_MAB59585S_QA060_T01_B01_000` read -8.7 mm on the hulls, where
+the raw meshes read +33.2 mm.  Three recut attempts did not move it: each halved one hull
+of a 965 mm forearm shell, still far too coarse.
+
+The arm's shells cannot pass `--hull-fill`: every shell of 10 mm or more on all seven arm
+links fills between 0.000 and 0.22 of its bounding box (hollow castings; most are open and
+score 0).  So any arm cell above 0 splits every arm shell wider than the cell, and the
+cell size is the only control.
+
+Measured on a scratch copy of the study, re-cutting off, one placement pass per setting.
+Checks are `in_collision` over 400 states spread across the joint range and 400 within
+0.05 rad of the two refused poses.  The machine was running other work.
+
+| cell | arm hulls | link 4 at 1Q20 | 1Q20 | spread | near |
+|---|---|---|---|---|---|
+| 0 | 27 | -8.7 | refused | 0.94 / 0.98 ms | 4.72 / 5.04 ms |
+| 400 | 57 | -8.7 | refused | 0.70 | 4.36 |
+| 300 | 86 | -6.7 | refused | 0.53 | 4.35 |
+| 275 | 101 | +33.2 | placed | 0.48 | 4.01 |
+| 250 | 124 | +33.2 | placed | 0.44 | 3.89 |
+| 200 | 204 | +33.2 | placed | 0.36 / 0.42 | 3.82 / 4.28 |
+| 150 | 356 | +33.2 | placed | 0.34 | 3.82 |
+| 100 | 883 | +33.2 | placed | 0.34 | 3.97 |
+| 75 | 1626 | +33.2 | placed | 0.40 | 4.25 |
+
+Two figures mean cell 0 and 200 were run a second time.  At every cell size the start
+pose was clear, the SRDF disabled 33 pairs and no pair margin was adjusted.  The same
+states were in contact at every cell size (38 and 351), so the arm's verdicts away from
+this pose did not change.
+
+Finer arm hulls made checks *faster*, down to about 100-150 mm: fewer of a big hull's
+bounding boxes overlap the fixture's in the broadphase.  200 was chosen as about a third
+below the first failing size (300), with checks already near the fastest.  It is one pose
+on one robot: the cut-off depends on where the grid falls on the shell.  `robot_link5` still
+reads +26.2 mm at 200 against +41.4 mm at 100, so the arm still over-claims ~15 mm there.
+
+1Q18 is a separate problem and stays refused: `gun_body` against the same fixture reads
+-2.6 mm on the raw meshes.

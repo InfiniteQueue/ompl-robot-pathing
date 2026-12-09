@@ -1792,9 +1792,12 @@ transform is involved.
   radius measured from the captured TCP has to cover the opening range too. It needs
   `--gun-cell-mm` above 0 to do anything, which it is by default (60).
 
-**The arm has no equivalent.** It has no fixed feature worth focusing on, and it is the one
-category that never comes near anything, so it refines everywhere — which, at
-`--robot-cell-mm 0`, means not at all.
+**The arm has no equivalent.** It has no fixed feature worth focusing on, so it refines
+everywhere, at `--robot-cell-mm` (200 by default). Arm castings are hollow or open, so the
+fill check passes none of them and every arm shell wider than the cell is split. Left as
+one hull per shell, a forearm can claim tens of millimetres it does not occupy: on one
+study the forearm's hull read 8.7 mm into a fixture that the raw forearm cleared by
+33.2 mm, and the locator was refused. `--robot-cell-mm 0` restores one hull per shell.
 
 Two details are load-bearing:
 
@@ -1899,7 +1902,7 @@ A selection; `python main.py --help` lists every flag with its current default.
 | `--recut-blocking-hulls` | true | re-measure a hull that refuses a waypoint against the raw CAD and cut it finer if it over-reports |
 | `--recut-attempts` | 3 | how many times the locators may be placed again against re-cut geometry; 0 keeps the measurement and skips the retry |
 | `--recut-floor-mm` | 2 | stop re-cutting once half the hull's own diagonal is under this |
-| `--robot-cell-mm` | 0 | cell size for the arm's own links |
+| `--robot-cell-mm` | 200 | cell size for the arm's own links; 0 keeps one hull per shell |
 | `--gun-cell-mm` | 60 | cell size for the gun body and moving tip |
 | `--tooling-cell-mm` | 30 | cell size for static objects the manifest calls tooling |
 | `--panel-cell-mm` | 20 | cell size for static objects the manifest calls panel |

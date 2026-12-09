@@ -808,15 +808,19 @@ def build_parser() -> argparse.ArgumentParser:
                         "matter, such as panelling full of shallow bowls that a hull "
                         "would skin over (default: %(default)g)")
     #CELL SIZE: ARM
-    p.add_argument("--robot-cell-mm", type=float, default=0, metavar="MM",
-                   help="--hull-cell-mm for the arm's own links. The arm never comes close "
-                        "enough to the parts for hull error to decide anything, so this is "
-                        "the first thing to switch off (default: %(default)g, i.e. off)")
+    p.add_argument("--robot-cell-mm", type=float, default=200, metavar="MM",
+                   help="--hull-cell-mm for the arm's own links, applied to the whole link "
+                        "since the arm has no focus point. A forearm or a base casting is "
+                        "hollow or open, so every arm shell wider than this fails "
+                        "--hull-fill and is split; one hull per shell can claim tens of "
+                        "millimetres of space the arm does not occupy, and refuse a "
+                        "waypoint for it. 0 leaves each shell one hull "
+                        "(default: %(default)g)")
     #FAR CELL SIZE: ARM
     p.add_argument("--robot-far-cell-mm", type=float, default=0, metavar="MM",
-                   help="--far-cell-mm for the arm's own links. Inert while "
-                        "--robot-cell-mm is 0, since nothing on the arm is refined at all "
-                        "(default: %(default)g, i.e. one hull)")
+                   help="--far-cell-mm for the arm's own links. Inert: the arm has no "
+                        "focus point, so --robot-cell-mm covers the whole link "
+                        "(default: %(default)g)")
     #CELL SIZE: GUN
     p.add_argument("--gun-cell-mm", type=float, default=60, metavar="MM",
                    help="--hull-cell-mm for the gun body and moving tip. Reduces "
