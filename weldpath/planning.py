@@ -2303,15 +2303,16 @@ class SamplerBudget:
     run at all -- only the segment's own clock does.  The point is that a run abandoned
     has made the same attempt on any machine and under any load, which a time limit
     cannot say: the same 30 s drew 50 samples on one segment and 215 on another
-    (2026-11-30).  The defaults are the current build's median rate, 5.9 samples a
-    second over 67 runs that ended on the clock, times the seconds they replace, so a
-    median run costs about what it did.  A sample limit of 0 bounds the run by the
-    phase's seconds instead.
+    (2026-11-30).  Phase one's default is the current build's median rate, 5.9 samples
+    a second over 67 runs that ended on the clock, times the 30 s it replaces, so a
+    median run costs about what it did.  Phase two's is phase one's times
+    ``--phase-two-sample-multiplier``, which ``main`` works out.  A sample limit of 0
+    bounds the run by the phase's seconds instead.
     """
     phase_one_runs: int = 5
     phase_one_seconds: float = DEFAULT_PLANNING_TIME
     phase_one_samples: int = 180    # joint tree samples per phase-one run; 0 uses seconds
-    phase_two_samples: int = 1400   # ...per phase-two run
+    phase_two_samples: int = 540    # ...per phase-two run: phase one's, times 3 by default
     # Phase two is no longer a stage of a transit -- the detour through the fallback
     # poses took its place.  These are what ``_recut_outside_band`` still spends: a gap
     # inside a Cartesian route is a small join at one fixed opening, and "any route" with
@@ -2876,6 +2877,15 @@ def _plan_detour(cell: Cell, qa: np.ndarray, qb: np.ndarray, *, poses: list,
     if not tree:
         log("      the cartesian tree is switched off, so the legs out of the locators "
             "go to the joint solver too, like the traverse between the poses")
+
+    # The Cartesian tree spends phase two's budget here as well.  It used to spend the
+    # Cartesian phase's own, so the one solver an extraction leg has got no more at the
+    # point where the direct transit had already failed than it got the first time.
+    # ``phase_two_samples`` is that budget times ``--phase-two-sample-multiplier``, as the
+    # joint tree's is phase one's times it; every Cartesian search below reads ``cfg``.
+    if cfg.cartesian is not None:
+        cfg = replace(cfg, cartesian=replace(cfg.cartesian,
+                                             samples=cfg.cartesian.phase_two_samples))
 
     # The traverse spends **phase two's** budget, not phase one's.  The detour took phase
     # two's job when it replaced it and went on spending phase one's runs, which was never

@@ -216,14 +216,18 @@ def build_parser() -> argparse.ArgumentParser:
                         "tree is usually the problem, so a longer single search helps "
                         "where another short one does not. See --phase-two-max-runs for "
                         "what still reaches it. Bounds a run only under "
-                        "--phase-two-samples 0 (default: %(default)g)")
-    #PHASE TWO RUN LENGTH IN SAMPLES, FOR THE JOINT TREE
-    p.add_argument("--phase-two-samples", type=int, default=1400, metavar="N",
-                   help="how many samples one phase-two run of the joint tree draws before "
-                        "giving up, in place of --phase-two-solve-seconds; also what a "
-                        "detour's traverse leg gets per run. The 240 s it replaces at the "
-                        "same median rate as --phase-one-samples. 0 times runs by "
-                        "--phase-two-solve-seconds instead (default: %(default)s)")
+                        "--phase-one-samples 0 (default: %(default)g)")
+    #PHASE TWO RUN LENGTH, AS A MULTIPLE OF PHASE ONE'S AND THE CARTESIAN PHASE'S
+    p.add_argument("--phase-two-sample-multiplier", type=float, default=3.0, metavar="X",
+                   help="phase two's sample budgets as a multiple of the ones before it: a "
+                        "phase-two joint tree run -- a detour's traverse leg, or a gap the "
+                        "recut joins -- draws this many times --phase-one-samples, and the "
+                        "Cartesian tree on a detour's extraction legs this many times "
+                        "--cartesian-solve-samples per gun opening. Both stop at their "
+                        "first route, so this costs time only where an attempt fails. "
+                        "Where either of those is 0 its phase-two runs are timed instead, "
+                        "by --phase-two-solve-seconds and --cartesian-solve-seconds, "
+                        "which this does not scale (default: %(default)g)")
     #CARTESIAN TREE: WHEN ONE GUN OPENING IS ABANDONED
     p.add_argument("--cartesian-solve-seconds", "--cartesian-seconds", type=float,
                    default=120.0, metavar="SECONDS", dest="cartesian_solve_seconds",
@@ -1584,6 +1588,13 @@ def _run(args: argparse.Namespace, directory: str) -> int:
             f"and each holds its own collision managers and caches")
     else:
         log("planning:")
+
+    def phase_two(samples: int) -> int:
+        """Phase two's sample budget from the one before it; 0 stays 0, so stays timed."""
+        if samples <= 0:
+            return 0
+        return max(1, round(samples * max(args.phase_two_sample_multiplier, 0.0)))
+
     planner = ToolpathPlanner(
         cell, man,
         sampling=SamplerBudget(phase_one_runs=args.phase_one_runs,
@@ -1591,9 +1602,11 @@ def _run(args: argparse.Namespace, directory: str) -> int:
                                phase_one_samples=max(args.phase_one_samples, 0),
                                phase_two_max_runs=args.phase_two_max_runs,
                                phase_two_seconds=args.phase_two_solve_seconds,
-                               phase_two_samples=max(args.phase_two_samples, 0)),
+                               phase_two_samples=phase_two(args.phase_one_samples)),
         cartesian=CartesianBudget(seconds=args.cartesian_solve_seconds,
                                   samples=max(args.cartesian_solve_samples, 0),
+                                  phase_two_samples=phase_two(
+                                      args.cartesian_solve_samples),
                                   process_seconds=args.cartesian_process_seconds,
                                   gun_openings=args.cartesian_gun_openings,
                                   extend_mm=args.cartesian_extend_mm,

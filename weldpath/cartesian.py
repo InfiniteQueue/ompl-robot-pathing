@@ -120,9 +120,15 @@ class CartesianBudget:
     there is one.  The default, 70, is the current build's median rate (0.56 samples a
     second over 34 searches that ended on the clock, 2026-11-30) times the 120 s it
     replaces.  0 abandons the opening on ``seconds`` instead.
+
+    ``phase_two_samples`` is ``samples`` for the searches that run where phase two used
+    to: a detour's extraction legs, and its traverse where no joint tree run is left to
+    plan it.  ``main`` sets it to ``samples`` times ``--phase-two-sample-multiplier``.
+    0 there too abandons the opening on ``seconds``.
     """
     seconds: float = 20.0           # wall clock before one gun opening is abandoned
     samples: int = 70               # samples before one gun opening is abandoned; 0 times it
+    phase_two_samples: int = 210    # ...on a detour's legs, where phase two used to run
     process_seconds: float = 20.0   # wall clock on better routes, once one is found
     gun_openings: int = 3           # least openings attempted, where that many exist
     max_iters: int = 4000           # sample budget, whichever runs out first
